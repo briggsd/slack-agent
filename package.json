@@ -14,7 +14,7 @@
     "gate": "npm run check && npm run boundaries"
   },
   "dependencies": {
-    "@slack/bolt": "^3.22.0",
+    "@slack/bolt": "^4.7.3",
     "better-sqlite3": "^12.11.1",
     "dotenv": "^16.4.5"
   },
