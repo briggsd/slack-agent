@@ -160,6 +160,39 @@ export function isSlackMsgTooLong(err: unknown): boolean {
   return false;
 }
 
+/** Four actionable delivery-failure buckets for {@link classifyDeliveryError}. */
+export type DeliveryClass = 'transient' | 'content_rejected' | 'unreachable' | 'unknown';
+
+const DELIVERY_TRANSIENT = new Set([
+  'rate_limited', 'service_unavailable', 'internal_error', 'fatal_error',
+]);
+const DELIVERY_CONTENT_REJECTED = new Set([
+  'msg_too_long', 'msg_blocks_too_long', 'invalid_blocks',
+]);
+const DELIVERY_UNREACHABLE = new Set([
+  'channel_not_found', 'not_in_channel', 'is_archived', 'account_inactive', 'restricted_action',
+]);
+
+/**
+ * Read the Slack `data.error` code from `err` and its `.cause` (mirrors `isSlackMsgTooLong`'s
+ * two-candidate loop) and map it to one of four delivery-failure buckets.
+ */
+export function classifyDeliveryError(err: unknown): DeliveryClass {
+  for (const c of [err, (err as { cause?: unknown })?.cause]) {
+    if (c !== null && c !== undefined && typeof c === 'object') {
+      const o = c as { data?: { error?: unknown } };
+      const code = typeof o.data?.error === 'string' ? o.data.error : undefined;
+      if (code !== undefined) {
+        if (DELIVERY_TRANSIENT.has(code)) return 'transient';
+        if (DELIVERY_CONTENT_REJECTED.has(code)) return 'content_rejected';
+        if (DELIVERY_UNREACHABLE.has(code)) return 'unreachable';
+        return 'unknown';
+      }
+    }
+  }
+  return 'unknown';
+}
+
 function classifyBuildSpecApprovalReply(approvalId: string, specRef: string, reply: string): ApprovalControl {
   const norm = reply.trim().toLowerCase();
   if (BUILD_SPEC_APPROVE.has(norm)) {
@@ -178,6 +211,9 @@ function formatBuildSpecApprovalPrompt(prompt: string, assistantText?: string): 
     ? `${prompt}\n\n${instruction}\n\n${assistantText}`
     : `${prompt}\n\n${instruction}`;
 }
+
+/** Outcome from {@link SessionManager.deliverReply} — the method never throws. */
+type DeliveryOutcome = { ok: true } | { ok: false; code: DeliveryClass };
 
 export class SessionManager {
   private sessions = new Map<string, Session>();
@@ -789,32 +825,6 @@ export class SessionManager {
         await updatePlaceholder(this.slack, placeholder, text);
       }
     };
-    // Post `text`; if it exceeds the inline limit, post a short preview and upload the
-    // full text as a file so the content is never dropped. No-op when no placeholder.
-    const tryUpdateOrFile = async (text: string, filename: string): Promise<void> => {
-      if (placeholder === null) return;
-      if (text.length <= SLACK_INLINE_LIMIT) {
-        await updatePlaceholder(this.slack, placeholder, text);
-        return;
-      }
-      const preview = text.slice(0, PREVIEW_LEN);
-      await updatePlaceholder(
-        this.slack,
-        placeholder,
-        `${preview}\n\n_…reply too long for Slack — full text attached as ${filename}._`,
-      );
-      try {
-        await this.slack.uploadFile({
-          channel: item.channel,
-          thread_ts: item.threadTs,
-          filename,
-          data: Buffer.from(text, 'utf-8'),
-        });
-      } catch (uploadErr: unknown) {
-        console.error(`[session] reply file upload failed in ${session.key}: ${gatewayErrorMeta(uploadErr)}`);
-        // The preview is already posted; nothing more to do.
-      }
-    };
     try {
       let resume: GateResume | BuildOutcome | ExecOutcome | undefined;
       while (true) {
@@ -845,10 +855,13 @@ export class SessionManager {
             await tryUpdate(`:x: Failed to upload file ${event.name}: ${uploadMsg}`);
           }
         } else if (event.type === 'text') {
-          if (session.pendingApproval?.kind === 'build_spec') {
-            await tryUpdateOrFile(formatBuildSpecApprovalPrompt(session.pendingApproval.prompt, event.text), 'response.md');
-          } else {
-            await tryUpdateOrFile(event.text, 'response.md');
+          const finalText =
+            session.pendingApproval?.kind === 'build_spec'
+              ? formatBuildSpecApprovalPrompt(session.pendingApproval.prompt, event.text)
+              : event.text;
+          const deliveryOutcome = await this.deliverReply(finalText, placeholder, item, session);
+          if (!deliveryOutcome.ok) {
+            console.error(`[session] reply delivery gave up ${session.key}: ${deliveryOutcome.code}`);
           }
         } else if (event.type === 'approval_requested') {
           session.pendingApproval = {
@@ -1054,6 +1067,107 @@ export class SessionManager {
       }
     }
     return captured;
+  }
+
+  /**
+   * Deliver `text` as the final reply for a turn — NEVER throws; all failures handled
+   * internally and returned as a `DeliveryOutcome`.
+   *
+   * Three paths:
+   * - No placeholder: `{ ok: false, code: 'unreachable' }` immediately.
+   * - Inline (`text.length <= SLACK_INLINE_LIMIT`): `updatePlaceholder(text)`.
+   *   Transient failure → one retry; content_rejected → fall through to file path;
+   *   unreachable/unknown → log + give up.
+   * - File path (`text.length > SLACK_INLINE_LIMIT` or content_rejected fallthrough):
+   *   preview `updatePlaceholder` then `uploadFile('response.md')`.
+   *   Upload transient failure → one retry; else log + give up.
+   *
+   * Never logs reply content — only the session key and the {@link DeliveryClass} code.
+   */
+  private async deliverReply(
+    text: string,
+    placeholder: Placeholder | null,
+    item: QueueItem,
+    session: Session,
+  ): Promise<DeliveryOutcome> {
+    if (placeholder === null) {
+      return { ok: false, code: 'unreachable' };
+    }
+
+    // Route on UTF-8 BYTE length, not text.length (UTF-16 code units): Slack sizes
+    // messages in bytes, so a multibyte-heavy reply must go straight to the file path
+    // rather than take a guaranteed-failing inline round-trip. The content_rejected
+    // fallthrough below stays as a safety net for anything that still slips through.
+    if (Buffer.byteLength(text, 'utf-8') <= SLACK_INLINE_LIMIT) {
+      // ── Inline path ──
+      try {
+        await updatePlaceholder(this.slack, placeholder, text);
+        return { ok: true };
+      } catch (err: unknown) {
+        const cls = classifyDeliveryError(err);
+        if (cls === 'transient') {
+          try {
+            await updatePlaceholder(this.slack, placeholder, text);
+            return { ok: true };
+          } catch (retryErr: unknown) {
+            const retryCls = classifyDeliveryError(retryErr);
+            // A retry that surfaces content_rejected must still fall through to the
+            // file path — otherwise a transient-then-too-long reply is dropped.
+            if (retryCls !== 'content_rejected') {
+              console.error(`[session] reply delivery transient retry exhausted ${session.key}: ${retryCls}`);
+              return { ok: false, code: retryCls };
+            }
+            // fall through to file path below
+          }
+        } else if (cls === 'content_rejected') {
+          // fall through to file path below
+        } else {
+          // unreachable or unknown — give up immediately
+          console.error(`[session] reply delivery failed ${session.key}: ${cls}`);
+          return { ok: false, code: cls };
+        }
+      }
+    }
+
+    // ── File path (text.length > SLACK_INLINE_LIMIT or content_rejected fallthrough) ──
+    const filename = 'response.md';
+    const preview = text.slice(0, PREVIEW_LEN);
+
+    // Post preview — best effort; classify + give up if it fails.
+    try {
+      await updatePlaceholder(
+        this.slack,
+        placeholder,
+        `${preview}\n\n_…reply too long for Slack — full text attached as ${filename}._`,
+      );
+    } catch (previewErr: unknown) {
+      const cls = classifyDeliveryError(previewErr);
+      console.error(`[session] reply preview post failed ${session.key}: ${cls}`);
+      return { ok: false, code: cls };
+    }
+
+    // Upload the full text.
+    const data = Buffer.from(text, 'utf-8');
+    const doUpload = (): Promise<void> =>
+      this.slack.uploadFile({ channel: item.channel, thread_ts: item.threadTs, filename, data });
+
+    try {
+      await doUpload();
+      return { ok: true };
+    } catch (uploadErr: unknown) {
+      const cls = classifyDeliveryError(uploadErr);
+      if (cls === 'transient') {
+        try {
+          await doUpload();
+          return { ok: true };
+        } catch {
+          console.error(`[session] reply file upload transient retry exhausted ${session.key}: transient`);
+          return { ok: false, code: 'transient' };
+        }
+      }
+      console.error(`[session] reply file upload failed ${session.key}: ${cls}`);
+      return { ok: false, code: cls };
+    }
   }
 
   /**
@@ -1322,10 +1436,11 @@ export class SessionManager {
         console.error(`[session] error processing message in ${session.key}: ${meta}`);
         if (placeholder !== null) {
           try {
-            const userMsg = isSlackMsgTooLong(err)
-              ? ':x: That response was too long to post in Slack — try a narrower question.'
-              : `:x: Unexpected error: ${err instanceof Error ? err.message : String(err)}`;
-            await updatePlaceholder(this.slack, placeholder, userMsg);
+            await updatePlaceholder(
+              this.slack,
+              placeholder,
+              `:x: Unexpected error: ${err instanceof Error ? err.message : String(err)}`,
+            );
           } catch {
             // best effort
           }
