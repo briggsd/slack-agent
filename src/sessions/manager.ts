@@ -1094,7 +1094,11 @@ export class SessionManager {
       return { ok: false, code: 'unreachable' };
     }
 
-    if (text.length <= SLACK_INLINE_LIMIT) {
+    // Route on UTF-8 BYTE length, not text.length (UTF-16 code units): Slack sizes
+    // messages in bytes, so a multibyte-heavy reply must go straight to the file path
+    // rather than take a guaranteed-failing inline round-trip. The content_rejected
+    // fallthrough below stays as a safety net for anything that still slips through.
+    if (Buffer.byteLength(text, 'utf-8') <= SLACK_INLINE_LIMIT) {
       // ── Inline path ──
       try {
         await updatePlaceholder(this.slack, placeholder, text);
@@ -1105,9 +1109,15 @@ export class SessionManager {
           try {
             await updatePlaceholder(this.slack, placeholder, text);
             return { ok: true };
-          } catch {
-            console.error(`[session] reply delivery transient retry exhausted ${session.key}: transient`);
-            return { ok: false, code: 'transient' };
+          } catch (retryErr: unknown) {
+            const retryCls = classifyDeliveryError(retryErr);
+            // A retry that surfaces content_rejected must still fall through to the
+            // file path — otherwise a transient-then-too-long reply is dropped.
+            if (retryCls !== 'content_rejected') {
+              console.error(`[session] reply delivery transient retry exhausted ${session.key}: ${retryCls}`);
+              return { ok: false, code: retryCls };
+            }
+            // fall through to file path below
           }
         } else if (cls === 'content_rejected') {
           // fall through to file path below

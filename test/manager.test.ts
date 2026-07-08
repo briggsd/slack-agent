@@ -3842,4 +3842,36 @@ describe('SessionManager — deliverReply floor', () => {
       errorSpy.mockRestore();
     }
   });
+
+  it('inline transient retry then content_rejected → falls through to file upload (never dropped)', async () => {
+    const text = 'short but flaky then rejected';
+    const slack = await runTextTurn(text, (s) => {
+      // update #1 → rate_limited (transient); retry #2 → msg_too_long (content_rejected);
+      // preview #3 → succeeds. Must fall through to the file path, not give up as transient.
+      s.updateErrors = [
+        makeSlackDeliveryError('rate_limited'),
+        makeSlackDeliveryError('msg_too_long'),
+      ];
+    });
+    const updateTexts = slack.updates.map((u) => u.text);
+    expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.data.toString('utf-8')).toBe(text);
+    expect(updateTexts.every((t) => !t.includes(':x:'))).toBe(true);
+  });
+
+  it('multibyte reply under the char limit but over the BYTE limit → routes straight to file, no failing inline attempt', async () => {
+    // '€' is 1 UTF-16 code unit but 3 UTF-8 bytes: 20000 of them = 20000 chars (≤ limit)
+    // but 60000 bytes (> limit). Must go to the file path without a full-text inline update.
+    const text = '€'.repeat(20000);
+    expect(text.length).toBeLessThanOrEqual(SLACK_INLINE_LIMIT);
+    expect(Buffer.byteLength(text, 'utf-8')).toBeGreaterThan(SLACK_INLINE_LIMIT);
+    const slack = await runTextTurn(text);
+    // The full text was never posted as an inline update — only the preview + note.
+    expect(slack.updates.every((u) => u.text !== text)).toBe(true);
+    const updateTexts = slack.updates.map((u) => u.text);
+    expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.data.toString('utf-8')).toBe(text);
+  });
 });
