@@ -28,7 +28,7 @@ import { SqliteSessionStore } from '../src/sessions/store.js';
 import { FakeSlackClient } from '../src/slack/fake-slack-client.js';
 import type { SlackClientLike } from '../src/slack/responder.js';
 import { SLACK_INLINE_LIMIT } from '../src/slack/responder.js';
-import { gatewayErrorMeta, isSlackMsgTooLong } from '../src/sessions/manager.js';
+import { gatewayErrorMeta, isSlackMsgTooLong, classifyDeliveryError } from '../src/sessions/manager.js';
 import type { PrState, PrStateReader } from '../src/sessions/pr-state-reader.js';
 
 /**
@@ -3447,8 +3447,8 @@ describe('isSlackMsgTooLong', () => {
   });
 });
 
-describe('SessionManager — drain catch posts friendly message for msg_too_long', () => {
-  it('posts the friendly too-long message when the runner throws a Slack msg_too_long error', async () => {
+describe('SessionManager — drain catch: msg_too_long runner error now yields generic message', () => {
+  it('posts the generic unexpected-error message when the runner throws a Slack msg_too_long error', async () => {
     const slack = new FakeSlackClient();
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
@@ -3475,10 +3475,10 @@ describe('SessionManager — drain catch posts friendly message for msg_too_long
       });
       await new Promise((r) => setTimeout(r, 20));
 
+      // The outer catch no longer special-cases msg_too_long — it always posts the
+      // generic unexpected-error message (delivery is now owned by deliverReply).
       const lastUpdate = slack.updates[slack.updates.length - 1];
-      expect(lastUpdate?.text).toBe(
-        ':x: That response was too long to post in Slack — try a narrower question.',
-      );
+      expect(lastUpdate?.text).toBe(':x: Unexpected error: An API error occurred: msg_too_long');
 
       // The log line must carry slackCode but NOT the message body
       const errorCalls = errorSpy.mock.calls.map((c) => String(c[0]));
@@ -3655,6 +3655,191 @@ describe('SessionManager — long reply file-forward (tryUpdateOrFile)', () => {
     } finally {
       errorSpy.mockRestore();
       await manager.disposeAll();
+    }
+  });
+});
+
+// ── classifyDeliveryError — unit tests ────────────────────────────────────────
+
+/** Build a minimal Slack-shaped error with a data.error code. */
+function makeSlackDeliveryError(code: string): Error & { data: { error: string } } {
+  return Object.assign(new Error(`Slack error: ${code}`), { data: { error: code } });
+}
+
+describe('classifyDeliveryError', () => {
+  it('classifies rate_limited as transient', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('rate_limited'))).toBe('transient');
+  });
+  it('classifies service_unavailable as transient', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('service_unavailable'))).toBe('transient');
+  });
+  it('classifies internal_error as transient', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('internal_error'))).toBe('transient');
+  });
+  it('classifies fatal_error as transient', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('fatal_error'))).toBe('transient');
+  });
+  it('classifies msg_too_long as content_rejected', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('msg_too_long'))).toBe('content_rejected');
+  });
+  it('classifies msg_blocks_too_long as content_rejected', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('msg_blocks_too_long'))).toBe('content_rejected');
+  });
+  it('classifies invalid_blocks as content_rejected', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('invalid_blocks'))).toBe('content_rejected');
+  });
+  it('classifies channel_not_found as unreachable', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('channel_not_found'))).toBe('unreachable');
+  });
+  it('classifies not_in_channel as unreachable', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('not_in_channel'))).toBe('unreachable');
+  });
+  it('classifies is_archived as unreachable', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('is_archived'))).toBe('unreachable');
+  });
+  it('classifies account_inactive as unreachable', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('account_inactive'))).toBe('unreachable');
+  });
+  it('classifies restricted_action as unreachable', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('restricted_action'))).toBe('unreachable');
+  });
+  it('classifies an unrecognised Slack code as unknown', () => {
+    expect(classifyDeliveryError(makeSlackDeliveryError('some_future_code'))).toBe('unknown');
+  });
+  it('classifies a plain non-Slack Error (no data.error) as unknown', () => {
+    expect(classifyDeliveryError(new Error('network error'))).toBe('unknown');
+  });
+  it('reads the code from err.cause when err has no data.error', () => {
+    const wrapper = Object.assign(new Error('wrapped'), {
+      cause: makeSlackDeliveryError('rate_limited'),
+    });
+    expect(classifyDeliveryError(wrapper)).toBe('transient');
+  });
+  it('prefers err over err.cause when both carry a data.error', () => {
+    const inner = makeSlackDeliveryError('rate_limited');
+    const outer = Object.assign(makeSlackDeliveryError('msg_too_long'), { cause: inner });
+    expect(classifyDeliveryError(outer)).toBe('content_rejected');
+  });
+  it('returns unknown for null and undefined', () => {
+    expect(classifyDeliveryError(null)).toBe('unknown');
+    expect(classifyDeliveryError(undefined)).toBe('unknown');
+  });
+});
+
+// ── deliverReply floor — integration tests via SessionManager + FakeSlackClient ──
+
+/** Run one drain turn that emits a single text event; return the FakeSlackClient. */
+async function runTextTurn(
+  text: string,
+  setup?: (slack: FakeSlackClient) => void,
+): Promise<FakeSlackClient> {
+  const slack = new FakeSlackClient();
+  setup?.(slack);
+  const factory = new FakeRunnerFactory([[{ type: 'text', text }] as RunnerEvent[]]);
+  const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
+  await manager.enqueueNew('TEAM:C:T', { message: 'hi', channel: 'C', threadTs: 'T' });
+  await new Promise<void>((r) => setTimeout(r, 20));
+  return slack;
+}
+
+describe('SessionManager — deliverReply floor', () => {
+  it('happy inline (≤ SLACK_INLINE_LIMIT) — one update, no upload', async () => {
+    const shortText = 'a'.repeat(SLACK_INLINE_LIMIT);
+    const slack = await runTextTurn(shortText);
+    const lastUpdate = slack.updates[slack.updates.length - 1];
+    expect(lastUpdate?.text).toBe(shortText);
+    expect(slack.uploads).toHaveLength(0);
+  });
+
+  it('large reply (> SLACK_INLINE_LIMIT) — preview update + response.md upload', async () => {
+    const longText = 'x'.repeat(SLACK_INLINE_LIMIT + 1000);
+    const slack = await runTextTurn(longText);
+    const updateTexts = slack.updates.map((u) => u.text);
+    expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.filename).toBe('response.md');
+    expect(slack.uploads[0]?.data.toString('utf-8')).toBe(longText);
+  });
+
+  it('inline update throws msg_too_long (content_rejected) → falls through to file upload, no dead-end', async () => {
+    const text = 'short but Slack rejected it';
+    const slack = await runTextTurn(text, (s) => {
+      // First update call throws content_rejected; subsequent calls succeed
+      s.updateErrors = [makeSlackDeliveryError('msg_too_long')];
+    });
+    // Preview was posted on the second update call
+    const updateTexts = slack.updates.map((u) => u.text);
+    expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
+    // Full text uploaded as response.md
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.filename).toBe('response.md');
+    // No dead-end `:x:` message was posted
+    expect(updateTexts.every((t) => !t.includes(':x:'))).toBe(true);
+  });
+
+  it('inline update throws rate_limited (transient) → retried once, succeeds, no upload', async () => {
+    const text = 'hello world';
+    const slack = await runTextTurn(text, (s) => {
+      // First call throws rate_limited; retry (second call) succeeds
+      s.updateErrors = [makeSlackDeliveryError('rate_limited'), null];
+    });
+    // The retry succeeded — the text appears in updates
+    const updateTexts = slack.updates.map((u) => u.text);
+    expect(updateTexts.some((t) => t === text)).toBe(true);
+    // No file upload (inline retry succeeded)
+    expect(slack.uploads).toHaveLength(0);
+  });
+
+  it('inline update throws is_archived (unreachable) → gives up, no upload, no :x: error post', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const text = 'hello world';
+      const slack = await runTextTurn(text, (s) => {
+        s.updateErrors = [makeSlackDeliveryError('is_archived')];
+      });
+      // No uploads
+      expect(slack.uploads).toHaveLength(0);
+      // No :x: error update posted to Slack (the floor gives up silently to the user)
+      expect(slack.updates.every((u) => !u.text.includes(':x:'))).toBe(true);
+      // The code was logged
+      const errorCalls = errorSpy.mock.calls.map((c) => String(c[0]));
+      expect(errorCalls.some((l) => l.includes('unreachable'))).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('upload throws rate_limited (transient) → retried once, succeeds — preview and upload present', async () => {
+    const longText = 'y'.repeat(SLACK_INLINE_LIMIT + 500);
+    const slack = await runTextTurn(longText, (s) => {
+      // First upload throws transient; retry succeeds
+      s.uploadErrors = [makeSlackDeliveryError('rate_limited'), null];
+    });
+    // Preview was posted
+    const updateTexts = slack.updates.map((u) => u.text);
+    expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
+    // Upload succeeded on retry
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.filename).toBe('response.md');
+  });
+
+  it('upload throws non-transient → gives up after one attempt, preview still posted, no :x: error', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const longText = 'z'.repeat(SLACK_INLINE_LIMIT + 100);
+      const slack = await runTextTurn(longText, (s) => {
+        // Upload throws an unreachable code; no retry
+        s.uploadErrors = [makeSlackDeliveryError('channel_not_found')];
+      });
+      // Preview was posted
+      const updateTexts = slack.updates.map((u) => u.text);
+      expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
+      // No successful upload
+      expect(slack.uploads).toHaveLength(0);
+      // No :x: error update to the user
+      expect(updateTexts.every((u) => !u.includes(':x:'))).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
     }
   });
 });
