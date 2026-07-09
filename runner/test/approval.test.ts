@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { ApprovalCoordinator, parseInbound } from '../src/approval.js';
-import type { BuildResultMessage } from '../src/protocol.js';
+import type { BuildResultMessage, PostReplyResultMessage } from '../src/protocol.js';
 
 function makeCoordinator() {
   const emitted: Array<{ specRef: string; id: string }> = [];
@@ -260,6 +260,78 @@ describe('parseInbound — build_result', () => {
 
   it('flags non-string id as bad', () => {
     const result = parseInbound(JSON.stringify({ type: 'build_result', id: 42, ok: true }));
+    expect(result.kind).toBe('bad');
+  });
+});
+
+describe('parseInbound — post_reply_result', () => {
+  it('parses a well-formed post_reply_result with ok:true', () => {
+    const result = parseInbound(
+      JSON.stringify({ type: 'post_reply_result', id: 'pr-1', ok: true }),
+    );
+    expect(result).toEqual({
+      kind: 'post_reply_result',
+      msg: { type: 'post_reply_result', id: 'pr-1', ok: true } satisfies PostReplyResultMessage,
+    });
+  });
+
+  it('parses a well-formed post_reply_result with ok:false', () => {
+    const result = parseInbound(
+      JSON.stringify({ type: 'post_reply_result', id: 'pr-2', ok: false }),
+    );
+    expect(result).toEqual({
+      kind: 'post_reply_result',
+      msg: { type: 'post_reply_result', id: 'pr-2', ok: false } satisfies PostReplyResultMessage,
+    });
+  });
+
+  it('parses post_reply_result with retry:true and reason string', () => {
+    const result = parseInbound(
+      JSON.stringify({ type: 'post_reply_result', id: 'pr-3', ok: false, retry: true, reason: 'too long' }),
+    );
+    expect(result).toEqual({
+      kind: 'post_reply_result',
+      msg: { type: 'post_reply_result', id: 'pr-3', ok: false, retry: true, reason: 'too long' } satisfies PostReplyResultMessage,
+    });
+  });
+
+  it('parses post_reply_result with retry:false (no reason)', () => {
+    const result = parseInbound(
+      JSON.stringify({ type: 'post_reply_result', id: 'pr-4', ok: true, retry: false }),
+    );
+    expect(result).toEqual({
+      kind: 'post_reply_result',
+      msg: { type: 'post_reply_result', id: 'pr-4', ok: true, retry: false } satisfies PostReplyResultMessage,
+    });
+  });
+
+  it('parses post_reply_result with reason but no retry', () => {
+    const result = parseInbound(
+      JSON.stringify({ type: 'post_reply_result', id: 'pr-5', ok: false, reason: 'shorten reply' }),
+    );
+    expect(result).toEqual({
+      kind: 'post_reply_result',
+      msg: { type: 'post_reply_result', id: 'pr-5', ok: false, reason: 'shorten reply' } satisfies PostReplyResultMessage,
+    });
+  });
+
+  it('flags missing id as bad', () => {
+    const result = parseInbound(JSON.stringify({ type: 'post_reply_result', ok: true }));
+    expect(result.kind).toBe('bad');
+  });
+
+  it('flags missing ok as bad', () => {
+    const result = parseInbound(JSON.stringify({ type: 'post_reply_result', id: 'pr-1' }));
+    expect(result.kind).toBe('bad');
+  });
+
+  it('flags non-boolean ok as bad', () => {
+    const result = parseInbound(JSON.stringify({ type: 'post_reply_result', id: 'pr-1', ok: 'true' }));
+    expect(result.kind).toBe('bad');
+  });
+
+  it('flags non-string id as bad', () => {
+    const result = parseInbound(JSON.stringify({ type: 'post_reply_result', id: 42, ok: true }));
     expect(result.kind).toBe('bad');
   });
 });

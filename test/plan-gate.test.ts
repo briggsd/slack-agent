@@ -178,7 +178,7 @@ describe('delimitAsData', () => {
 
 describe('planNode — re-plan feedback', () => {
   it('folds planFeedback into the prompt as delimited data and says "revising plan…"', async () => {
-    const inner = new FakeRunner('k', [[{ type: 'text', text: 'plan v2' }]]);
+    const inner = new FakeRunner('k', [[{ type: 'post_reply', text: 'plan v2' }]]);
     const deps: OneShotDeps = { inner, gitNodes: new FakeGitNodeExecutor() };
     const ctx = makeAgenticCtx({ planFeedback: 'use a different approach' });
 
@@ -192,7 +192,7 @@ describe('planNode — re-plan feedback', () => {
   });
 
   it('first-pass plan has no feedback section and says "planning…"', async () => {
-    const inner = new FakeRunner('k', [[{ type: 'text', text: 'plan v1' }]]);
+    const inner = new FakeRunner('k', [[{ type: 'post_reply', text: 'plan v1' }]]);
     const deps: OneShotDeps = { inner, gitNodes: new FakeGitNodeExecutor() };
     const ctx = makeAgenticCtx();
 
@@ -214,9 +214,9 @@ describe('supervised one-shot orchestrator', () => {
     const broker = new FakeBroker();
     const gitNodes = new FakeGitNodeExecutor('https://example.test/pr/9');
     const inner = new FakeRunner('k', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
 
     const events = await driveSupervised(makeOrch(inner, broker, gitNodes).send('github:a/b do x'), [
@@ -238,10 +238,10 @@ describe('supervised one-shot orchestrator', () => {
     const broker = new FakeBroker();
     const gitNodes = new FakeGitNodeExecutor();
     const inner = new FakeRunner('k', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan v1' }],
-      [{ type: 'text', text: 'plan v2' }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan v1' }],
+      [{ type: 'post_reply', text: 'plan v2' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
 
     const events = await driveSupervised(makeOrch(inner, broker, gitNodes).send('github:a/b do x'), [
@@ -262,8 +262,8 @@ describe('supervised one-shot orchestrator', () => {
     const broker = new FakeBroker();
     const gitNodes = new FakeGitNodeExecutor();
     const inner = new FakeRunner('k', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
     ]);
 
     const events = await driveSupervised(makeOrch(inner, broker, gitNodes).send('github:a/b do x'), [
@@ -283,8 +283,8 @@ describe('supervised one-shot orchestrator', () => {
     const broker = new FakeBroker();
     const gitNodes = new FakeGitNodeExecutor();
     const inner = new FakeRunner('k', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
     ]);
 
     const events = await driveSupervised(makeOrch(inner, broker, gitNodes).send('github:a/b do x'), [

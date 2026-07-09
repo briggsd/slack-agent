@@ -133,10 +133,10 @@ describe('DockerRunner — request_clone round-trip (S11)', () => {
     });
 
     // Turn completes normally
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'done' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'done' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('request_clone with cloneService returning ok:false writes clone_result{ok:false}', async () => {
@@ -165,9 +165,9 @@ describe('DockerRunner — request_clone round-trip (S11)', () => {
       error: 'auth failed',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'clone failed, trying another approach' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'clone failed, trying another approach' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'clone failed, trying another approach' });
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'clone failed, trying another approach' });
   });
 
   it('no cloneService wired → clone_result{ok:false, error:"clone unavailable"}', async () => {
@@ -194,9 +194,9 @@ describe('DockerRunner — request_clone round-trip (S11)', () => {
       error: 'clone unavailable',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'ok' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'ok' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'ok' });
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'ok' });
   });
 
   it('malformed request_clone (has id but no repo) → clone_result{ok:false, error:"malformed request"} unblocks the tool', async () => {
@@ -209,10 +209,10 @@ describe('DockerRunner — request_clone round-trip (S11)', () => {
 
     // No repo field
     fake.writeOut(JSON.stringify({ type: 'request_clone', id: 'clone-4' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
 
     // The fallback clone_result must be written to unblock the parked tool
     const cloneResultLine = fake.stdinLines.find((l) => l.includes('clone_result'));
@@ -239,10 +239,10 @@ describe('DockerRunner — carry-forward fix for malformed request_approval (S11
 
     // Has id but no specRef
     fake.writeOut(JSON.stringify({ type: 'request_approval', id: 'appr-x' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
 
     expect(fake.stdinLines.some((l) => l.includes('approval_verdict'))).toBe(false);
   });

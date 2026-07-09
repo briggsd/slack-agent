@@ -28,7 +28,8 @@ export type GatewayToRunnerMessage =
   | PrCommentResultMessage
   | RunChecksResultMessage
   | ProvisionResultMessage
-  | ReadIssueResultMessage;
+  | ReadIssueResultMessage
+  | PostReplyResultMessage;
 
 export type UserMessage = {
   type: 'user_message';
@@ -199,6 +200,17 @@ export type ReadIssueResultMessage = {
   reason?: string;  // present iff !ok — short, token-free
 };
 
+/** The gateway's delivery result for a {@link RequestPostReplyMessage}. `ok` = delivered
+ *  (inline or file-forwarded). `retry`/`reason` are RESERVED for 0019 Phase 2b (the agent
+ *  re-query loop) and are never set in Phase 2a. */
+export type PostReplyResultMessage = {
+  type: 'post_reply_result';
+  id: string;
+  ok: boolean;
+  retry?: boolean;   // Phase 2b: gateway invites a shorter reply
+  reason?: string;   // Phase 2b: the feedback/instruction for the re-query
+};
+
 // ── Runner → Gateway ──────────────────────────────────────────────────────────
 
 export type RunnerToGatewayMessage =
@@ -206,7 +218,7 @@ export type RunnerToGatewayMessage =
   | StatusMessage
   | HeartbeatMessage
   | FileMessage
-  | TextMessage
+  | RequestPostReplyMessage
   | UsageMessage
   | DecisionMessage
   | RequestApprovalMessage
@@ -256,11 +268,14 @@ export type FileMessage = {
   size: number;
 };
 
-/** Final assistant text for this turn. Emitted exactly once per user_message. */
-export type TextMessage = {
-  type: 'text';
-  id: string;
-  text: string;
+/** The runner asks the gateway to deliver `text` as this turn's reply. Serviced by the
+ *  drain loop (posts to Slack via the deliverReply floor) which answers with a
+ *  {@link PostReplyResultMessage} bearing the same id. Replaces the old fire-and-forget
+ *  `text` message. */
+export type RequestPostReplyMessage = {
+  type: 'request_post_reply';
+  id: string;    // echoes the user_message turn id
+  text: string;  // the reply text (raw agent output; gateway applies any presentation)
 };
 
 /**

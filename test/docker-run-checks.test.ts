@@ -129,9 +129,9 @@ describe('DockerRunner — request_run_checks round-trip', () => {
     });
     expect(checkService.checks).toEqual([{ repo: 'owner/repo', volume: 'slackbot-ws-test', kind: 'all' }]);
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'done' });
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'done' });
   });
 
   it('omitted kind defaults to all', async () => {
@@ -150,7 +150,7 @@ describe('DockerRunner — request_run_checks round-trip', () => {
     expect(checksResultLine).toBeDefined();
     expect(checkService.checks).toEqual([{ repo: 'owner/repo', volume: 'vol', kind: 'all' }]);
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     await e2Promise;
   });
 
@@ -163,10 +163,10 @@ describe('DockerRunner — request_run_checks round-trip', () => {
     await tick();
 
     fake.writeOut(JSON.stringify({ type: 'request_run_checks', id: 'checks-3', repo: 'owner/repo', kind: 'build' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
 
     const checksResultLine = fake.stdinLines.find((l) => l.includes('run_checks_result'));
     expect(checksResultLine).toBeDefined();
@@ -188,10 +188,10 @@ describe('DockerRunner — request_run_checks round-trip', () => {
     await tick();
 
     fake.writeOut(JSON.stringify({ type: 'request_run_checks', id: 'checks-3b', repo: 'owner/repo/extra', kind: 'all' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
 
     const checksResultLine = fake.stdinLines.find((l) => l.includes('checks-3b'));
     expect(checksResultLine).toBeDefined();
@@ -226,7 +226,7 @@ describe('DockerRunner — request_run_checks round-trip', () => {
       reason: 'run_checks unavailable',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     await e2Promise;
   });
 });

@@ -121,11 +121,11 @@ describe('DockerRunner — request_build round-trip (S12b)', () => {
       ok: true,
     });
 
-    // Turn completes normally after the build
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'PR opened!' }));
+    // Turn completes normally after the build (via request_post_reply)
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'PR opened!' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'PR opened!' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'PR opened!' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('request_build → feed back BuildOutcome{ok:false} → build_result{ok:false, reason} written', async () => {
@@ -152,10 +152,10 @@ describe('DockerRunner — request_build round-trip (S12b)', () => {
       reason: 'CI failed: 3 tests red',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'build failed' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'build failed' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'build failed' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'build failed' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('malformed request_build (has id but non-string repo) → build_result{ok:false, reason:"malformed request"} unblocks the tool', async () => {
@@ -167,10 +167,10 @@ describe('DockerRunner — request_build round-trip (S12b)', () => {
 
     // No repo field — has id but repo is missing
     fake.writeOut(JSON.stringify({ type: 'request_build', id: 'build-3' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
 
     // The fallback build_result must be written to unblock the parked tool
     const buildResultLine = fake.stdinLines.find((l) => l.includes('build_result'));
@@ -204,10 +204,10 @@ describe('DockerRunner — request_build round-trip (S12b)', () => {
 
     await waitForStdinLine(fake, (l) => l.includes('build_result'));
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'shipped' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'shipped' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'shipped' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'shipped' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('request_build with undefined resume → build_result{ok:false, reason:"build failed"}', async () => {
@@ -234,9 +234,9 @@ describe('DockerRunner — request_build round-trip (S12b)', () => {
       reason: 'build failed',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'done' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'done' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 });

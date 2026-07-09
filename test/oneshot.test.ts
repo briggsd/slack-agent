@@ -110,14 +110,14 @@ describe('OneShotOrchestrator — happy path', () => {
     innerRunner = new FakeRunner('test-session', [
       [
         { type: 'status', text: 'running tool…' },
-        { type: 'text', text: 'research done' },
+        { type: 'post_reply', text: 'research done' },
       ],
       [
-        { type: 'text', text: 'plan done' },
+        { type: 'post_reply', text: 'plan done' },
       ],
       [
         { type: 'status', text: 'running tool…' },
-        { type: 'text', text: 'impl done' },
+        { type: 'post_reply', text: 'impl done' },
       ],
     ]);
     orch = new OneShotOrchestrator(innerRunner, broker, gitNodes, TEST_SESSION_KEY, 'task-001');
@@ -267,9 +267,9 @@ describe('OneShotOrchestrator — happy path', () => {
     // A plan summary longer than the 2000-char cap; the marker must follow the cut.
     const longPlan = 'p'.repeat(2500);
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: longPlan }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: longPlan }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
     const localGit = new FakeGitNodeExecutor('https://example.test/pr/43');
     const localOrch = new OneShotOrchestrator(inner, broker, localGit, TEST_SESSION_KEY, 'task-trunc');
@@ -293,9 +293,9 @@ describe('OneShotOrchestrator — non-gating checks', () => {
     gitNodes.setCheckResult('lint', { exitCode: 1, output: 'boom', skipped: false });
 
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-nongating');
 
@@ -328,9 +328,9 @@ describe('OneShotOrchestrator — non-gating checks', () => {
     gitNodes.setCheckResult('test', { exitCode: 0, output: '', skipped: true });
 
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-skipped');
 
@@ -394,9 +394,9 @@ describe('OneShotOrchestrator — post-lease git failure', () => {
     gitNodes.failNextPush(new Error('push failed: auth denied'));
     // Three agentic turns succeed (research, plan, implement); push then fails
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-003');
 
@@ -420,9 +420,9 @@ describe('OneShotOrchestrator — post-lease git failure', () => {
     gitNodes.failNextOpenChange(new Error('API rate limit'));
     // Three agentic turns succeed; openChangeRequest then fails
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-004');
 
@@ -446,8 +446,8 @@ describe('OneShotOrchestrator — branch failure', () => {
     gitNodes.failNextBranch(new Error('branch failed: no such workdir'));
     // Research and plan succeed before branch fails; implement is never reached
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-branch-fail');
 
@@ -542,7 +542,7 @@ describe('OneShotOrchestrator — plan failure', () => {
     const broker = new FakeBroker();
     const gitNodes = new FakeGitNodeExecutor();
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
+      [{ type: 'post_reply', text: 'research done' }],
       // plan turn errors
       [{ type: 'error', message: 'plan failed: model overloaded', reason: 'runner_error' }],
     ]);
@@ -572,8 +572,8 @@ describe('OneShotOrchestrator — implement failure', () => {
     const broker = new FakeBroker();
     const gitNodes = new FakeGitNodeExecutor();
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
       // implement turn errors
       [{ type: 'error', message: 'implement failed: agent crashed', reason: 'runner_error' }],
     ]);
@@ -640,9 +640,9 @@ describe('OneShotOrchestrator — revoke resilience', () => {
     const broker = new ThrowingRevokeBroker();
     const gitNodes = new FakeGitNodeExecutor('https://example.test/pr/7');
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-revoke');
 
@@ -665,9 +665,9 @@ describe('OneShotOrchestrator — workdir', () => {
     const broker = new FakeBroker();
     const gitNodes = new FakeGitNodeExecutor();
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-wd');
 
@@ -718,10 +718,10 @@ describe('OneShotOrchestrator — transient retry then success', () => {
 
     // research(1) + plan(1) + implement×2(2) = 4 turns
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl cycle 1 done' }],
-      [{ type: 'text', text: 'impl cycle 2 done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl cycle 1 done' }],
+      [{ type: 'post_reply', text: 'impl cycle 2 done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-retry');
 
@@ -764,9 +764,9 @@ describe('OneShotOrchestrator — permanent failure: no retry, PR still opens', 
 
     // research(1) + plan(1) + implement×1(1) = 3 turns (no retry)
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-perm');
 
@@ -814,10 +814,10 @@ describe('OneShotOrchestrator — exhaustion: implement runs maxAttempts times, 
 
     // research(1) + plan(1) + implement×2(maxAttempts=2) = 4 turns
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl cycle 1 done' }],
-      [{ type: 'text', text: 'impl cycle 2 done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl cycle 1 done' }],
+      [{ type: 'post_reply', text: 'impl cycle 2 done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-exhaust');
 
@@ -852,10 +852,10 @@ describe('OneShotOrchestrator — retry feeds failure output back to implement',
     ]);
 
     const inner = new FakeRunner('test-session', [
-      [{ type: 'text', text: 'research done' }],
-      [{ type: 'text', text: 'plan done' }],
-      [{ type: 'text', text: 'impl cycle 1 done' }],
-      [{ type: 'text', text: 'impl cycle 2 done' }],
+      [{ type: 'post_reply', text: 'research done' }],
+      [{ type: 'post_reply', text: 'plan done' }],
+      [{ type: 'post_reply', text: 'impl cycle 1 done' }],
+      [{ type: 'post_reply', text: 'impl cycle 2 done' }],
     ]);
     const orch = new OneShotOrchestrator(inner, broker, gitNodes, TEST_SESSION_KEY, 'task-feedback');
 

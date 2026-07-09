@@ -95,7 +95,7 @@ describe('S12a — createBuildRunner runs the build-tail blueprint', () => {
     const gitNodes = new FakeGitNodeExecutor('https://github.com/acme/widgets/pull/1');
     const baseFactory = new FakeRunnerFactory([
       // implement turn (the only agentic turn in build-tail)
-      [{ type: 'text', text: 'impl done' }],
+      [{ type: 'post_reply', text: 'impl done' }],
     ]);
 
     const factory = new DispatchingRunnerFactory(baseFactory, broker, gitNodes);
@@ -157,8 +157,8 @@ describe('S12a — createBuildRunner runs the build-tail blueprint', () => {
       skipped: false,
     });
     const baseFactory = new FakeRunnerFactory([
-      [{ type: 'text', text: 'impl cycle 1 done' }],
-      [{ type: 'text', text: 'impl cycle 2 done' }],
+      [{ type: 'post_reply', text: 'impl cycle 1 done' }],
+      [{ type: 'post_reply', text: 'impl cycle 2 done' }],
     ]);
 
     const factory = new DispatchingRunnerFactory(baseFactory, broker, gitNodes);
@@ -181,7 +181,7 @@ describe('S12a — createBuildRunner runs the build-tail blueprint', () => {
   it('rejects an unsafe repo slug (traversal) with an error event before any lease or git op', async () => {
     const broker = new FakeBroker();
     const gitNodes = new FakeGitNodeExecutor('https://github.com/x/y/pull/1');
-    const baseFactory = new FakeRunnerFactory([[{ type: 'text', text: 'impl' }]]);
+    const baseFactory = new FakeRunnerFactory([[{ type: 'post_reply', text: 'impl' }]]);
 
     const factory = new DispatchingRunnerFactory(baseFactory, broker, gitNodes);
     // '..' has no slash and is a traversal segment — isSafeRepoSlug must reject it.
@@ -296,13 +296,13 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
     // Router runner yields a run_build event then a text completion
     const routerScript: RunnerEvent[] = [
       { type: 'run_build', repo: 'acme/widgets' },
-      { type: 'text', text: 'router resumed' },
+      { type: 'post_reply', text: 'router resumed' },
     ];
 
     // Tail runner completes with local-only output
     const tailScript: RunnerEvent[] = [
       { type: 'status', text: 'testing…' },
-      { type: 'text', text: 'candidate ready locally' },
+      { type: 'post_reply', text: 'candidate ready locally' },
     ];
 
     const routerFactory = new FakeRunnerFactory([[...routerScript]]);
@@ -342,7 +342,7 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
 
     const routerScript: RunnerEvent[] = [
       { type: 'run_build', repo: 'acme/widgets' },
-      { type: 'text', text: 'build done' },
+      { type: 'post_reply', text: 'build done' },
     ];
 
     const tailScript: RunnerEvent[] = [
@@ -380,10 +380,10 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
 
     const routerScript: RunnerEvent[] = [
       { type: 'run_build', repo: 'org/my-proj' },
-      { type: 'text', text: 'done' },
+      { type: 'post_reply', text: 'done' },
     ];
 
-    const tailScript: RunnerEvent[] = [{ type: 'text', text: 'done locally' }];
+    const tailScript: RunnerEvent[] = [{ type: 'post_reply', text: 'done locally' }];
 
     const routerFactory = new FakeRunnerFactory([[...routerScript]]);
     const buildFactory = new FakeBuildFactory([[...tailScript]]);
@@ -411,7 +411,7 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
 
     const routerScript: RunnerEvent[] = [
       { type: 'run_build', repo: 'acme/widgets' },
-      { type: 'text', text: 'after build' },
+      { type: 'post_reply', text: 'after build' },
     ];
     const routerFactory = new FakeRunnerFactory([[...routerScript]]);
 
@@ -458,11 +458,11 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
       await routerReady;
       return [
         { type: 'run_build', repo: 'acme/widgets' },
-        { type: 'text', text: 'router resumed' },
+        { type: 'post_reply', text: 'router resumed' },
       ];
     };
     const routerFactory = new FakeRunnerFactory([routerScript]);
-    const buildFactory = new FakeBuildFactory([[{ type: 'text', text: 'should not run' }]]);
+    const buildFactory = new FakeBuildFactory([[{ type: 'post_reply', text: 'should not run' }]]);
     const manager = new SessionManager({
       idleTimeoutMs: 60_000,
       factory: routerFactory,
@@ -525,7 +525,7 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
     const tailCostMicroUsd = 2_500_000;
     const routerScript: RunnerEvent[] = [
       { type: 'run_build', repo: 'acme/widgets' },
-      { type: 'text', text: 'router resumed' },
+      { type: 'post_reply', text: 'router resumed' },
     ];
     const tailScript: RunnerEvent[] = [
       {
@@ -536,9 +536,9 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
         cacheReadTokens: 30,
         cacheCreationTokens: 40,
       },
-      { type: 'text', text: 'candidate ready locally' },
+      { type: 'post_reply', text: 'candidate ready locally' },
     ];
-    const routerFactory = new FakeRunnerFactory([[...routerScript], [{ type: 'text', text: 'should not run' }]]);
+    const routerFactory = new FakeRunnerFactory([[...routerScript], [{ type: 'post_reply', text: 'should not run' }]]);
     const buildFactory = new FakeBuildFactory([[...tailScript]]);
     const manager = new SessionManager({
       idleTimeoutMs: 60_000,
@@ -595,7 +595,7 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
     const slack = new FakeSlackClient();
     const routerScript: RunnerEvent[] = [
       { type: 'run_exec', host: 'github', repo: 'acme/widgets', instruction: 'ship it' },
-      { type: 'text', text: 'router resumed' },
+      { type: 'post_reply', text: 'router resumed' },
     ];
     const routerFactory = new FakeRunnerFactory([[...routerScript]]);
     const buildFactory = new FakeBuildFactory();
@@ -623,7 +623,7 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
     const store = new SqliteSessionStore(':memory:');
     const routerScript: RunnerEvent[] = [
       { type: 'run_exec', host: 'github', repo: 'acme/widgets', instruction: 'ship it' },
-      { type: 'text', text: 'router resumed' },
+      { type: 'post_reply', text: 'router resumed' },
     ];
     const routerFactory = new FakeRunnerFactory([[...routerScript]]);
     const buildFactory = new FakeBuildFactory();
@@ -655,7 +655,7 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
     store.recordExecOptIn('TEAM', 'U1', Date.now());
     const routerScript: RunnerEvent[] = [
       { type: 'run_exec', host: 'github', repo: 'acme/widgets', instruction: 'ship it' },
-      { type: 'text', text: 'router resumed' },
+      { type: 'post_reply', text: 'router resumed' },
     ];
     const execScript: RunnerEvent[] = [
       {
@@ -665,7 +665,7 @@ describe('S12a — SessionManager.runBuild via public drive path', () => {
         number: 42,
         headSha: 'exec-head-sha',
       },
-      { type: 'text', text: 'exec done' },
+      { type: 'post_reply', text: 'exec done' },
     ];
     const routerFactory = new FakeRunnerFactory([[...routerScript]]);
     const buildFactory = new FakeBuildFactory([], [[...execScript]]);
@@ -707,7 +707,7 @@ describe('S12a — driveToThread extraction is behaviour-preserving', () => {
 
     const script: RunnerEvent[] = [
       { type: 'status', text: 'thinking…' },
-      { type: 'text', text: 'hello there' },
+      { type: 'post_reply', text: 'hello there' },
     ];
 
     const factory = new FakeRunnerFactory([[...script]]);

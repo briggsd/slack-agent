@@ -45,7 +45,7 @@ class GateRunner implements SessionRunner {
     const resume = yield { type: 'await_approval', prompt: 'PLAN: do the thing' };
     this.received = resume;
     const tail = resume?.kind === 'reply' ? `:${resume.text}` : '';
-    yield { type: 'text', text: `resumed:${resume?.kind ?? 'none'}${tail}` };
+    yield { type: 'post_reply', text: `resumed:${resume?.kind ?? 'none'}${tail}` };
   }
   async dispose(): Promise<void> {}
 }
@@ -71,12 +71,12 @@ class BuildSpecGateRunner implements SessionRunner {
     this.approvals.push(opts?.approval);
     if (this.sendCount === 1) {
       yield { type: 'approval_requested', approvalId: 'appr-build-1', prompt: 'SPEC: do the thing', specRef: 'SPEC: do the thing' };
-      yield { type: 'text', text: 'APPROVAL REQUESTED' };
+      yield { type: 'post_reply', text: 'APPROVAL REQUESTED' };
       return;
     }
     const approval = opts?.approval;
     yield {
-      type: 'text',
+      type: 'post_reply',
       text: approval?.approved
         ? `resumed:${message}:approved`
         : `resumed:${message}:${approval?.feedback ?? 'rejected'}`,
@@ -165,7 +165,7 @@ function blockingTurn(): [() => void, TurnScript] {
   });
   const turn: TurnScript = async () => {
     await promise;
-    return [{ type: 'text', text: 'done' }] as RunnerEvent[];
+    return [{ type: 'post_reply', text: 'done' }] as RunnerEvent[];
   };
   return [resolve, turn];
 }
@@ -413,7 +413,7 @@ describe('SessionManager — file upload', () => {
     const factory = new FakeRunnerFactory([
       [
         { type: 'file', name: 'output.svg', data: fileData },
-        { type: 'text', text: 'here is your svg' },
+        { type: 'post_reply', text: 'here is your svg' },
       ] as RunnerEvent[],
     ]);
     const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
@@ -436,7 +436,7 @@ describe('SessionManager — file upload', () => {
     const factory = new FakeRunnerFactory([
       [
         { type: 'file', name: 'fail.bin', data: fileData },
-        { type: 'text', text: 'done anyway' },
+        { type: 'post_reply', text: 'done anyway' },
       ] as RunnerEvent[],
     ]);
     const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
@@ -511,7 +511,7 @@ describe('SessionManager — approval gate (await_approval)', () => {
       async *send(_m: string): RunnerStream {
         const resume = yield { type: 'await_approval', prompt: 'PLAN' };
         this.received = resume;
-        yield { type: 'text', text: `resumed:${resume?.kind ?? 'none'}` };
+        yield { type: 'post_reply', text: `resumed:${resume?.kind ?? 'none'}` };
       }
       async dispose(): Promise<void> {}
     }
@@ -924,7 +924,7 @@ describe('SessionManager — abandoned event', () => {
           yield { type: 'abandoned', reason: 'cancelled' };
         }
         this.tailRan = true;
-        yield { type: 'text', text: 'should not run' };
+        yield { type: 'post_reply', text: 'should not run' };
       } finally {
         this.finallyRan = true;
       }
@@ -1756,8 +1756,8 @@ describe('SessionManager — audit emission', () => {
     const slack = new FakeSlackClient();
     const store = new CapturingStore();
     const factory = new FakeRunnerFactory([
-      [{ type: 'text', text: 'first turn done' }],
-      [{ type: 'text', text: 'second turn done' }],
+      [{ type: 'post_reply', text: 'first turn done' }],
+      [{ type: 'post_reply', text: 'second turn done' }],
     ]);
     const nowValues = [100, 140, 200, 275, 300, 355];
     let nowIndex = 0;
@@ -1808,7 +1808,7 @@ describe('SessionManager — audit emission', () => {
       async *send(_m: string): RunnerStream {
         this.calls += 1;
         if (this.calls === 1) throw new Error('boom on first turn');
-        yield { type: 'text', text: 'second ok' };
+        yield { type: 'post_reply', text: 'second ok' };
       }
       async dispose(): Promise<void> {}
     }
@@ -1904,7 +1904,7 @@ describe('SessionManager — audit emission', () => {
     const routerFactory = new FakeRunnerFactory([
       [
         { type: 'run_exec', host: 'github', repo: 'a/b', instruction: 'ship it' },
-        { type: 'text', text: 'router resumed' },
+        { type: 'post_reply', text: 'router resumed' },
       ] as RunnerEvent[],
     ]);
     const buildRunnerFactory: BuildRunnerFactory = {
@@ -1945,10 +1945,10 @@ describe('SessionManager — audit emission', () => {
     store.recordExecOptIn('TEAM', 'U-REQ', Date.now()); // the requestor IS opted in
     // turn 0: the requestor's opening message; turn 1: a bystander's reply drives run_exec.
     const routerFactory = new FakeRunnerFactory([
-      [{ type: 'text', text: 'hi' }] as RunnerEvent[],
+      [{ type: 'post_reply', text: 'hi' }] as RunnerEvent[],
       [
         { type: 'run_exec', host: 'github', repo: 'a/b', instruction: 'ship it' },
-        { type: 'text', text: 'router resumed' },
+        { type: 'post_reply', text: 'router resumed' },
       ] as RunnerEvent[],
     ]);
     let execCreateCount = 0;
@@ -2002,7 +2002,7 @@ describe('SessionManager — audit emission', () => {
     const routerFactory = new FakeRunnerFactory([
       [
         { type: 'run_exec', host: 'github', repo: 'a/b', instruction: 'ship it' },
-        { type: 'text', text: 'router resumed' },
+        { type: 'post_reply', text: 'router resumed' },
       ] as RunnerEvent[],
     ]);
     const buildRunnerFactory: BuildRunnerFactory = {
@@ -2085,7 +2085,7 @@ describe('SessionManager — audit emission', () => {
           cacheReadTokens: 10,
           cacheCreationTokens: 20,
         },
-        { type: 'text', text: 'done' },
+        { type: 'post_reply', text: 'done' },
       ],
     ]);
     const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack, store });
@@ -2349,7 +2349,7 @@ class AbandonRunnerForAudit implements SessionRunner {
       if (resume?.kind === 'reply' && resume.text === 'cancel') {
         yield { type: 'abandoned', reason: 'cancelled' };
       }
-      yield { type: 'text', text: 'should not run' };
+      yield { type: 'post_reply', text: 'should not run' };
     } finally {
       this.finallyRan = true;
     }
@@ -2783,7 +2783,7 @@ class CostRunner implements SessionRunner {
     const cost = this.costs[Math.min(this.idx++, this.costs.length - 1)] ?? 0;
     async function* gen(): RunnerStream {
       yield { type: 'usage', costMicroUsd: cost, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
-      yield { type: 'text', text: 'ok' };
+      yield { type: 'post_reply', text: 'ok' };
     }
     return gen();
   }
@@ -3100,7 +3100,7 @@ describe('SessionManager — spend-caps enforcement', () => {
       await turn1Done;
       return [
         { type: 'usage', costMicroUsd: 5_000_000, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 },
-        { type: 'text', text: 'turn 1 done' },
+        { type: 'post_reply', text: 'turn 1 done' },
       ] as RunnerEvent[];
     };
 
@@ -3338,7 +3338,7 @@ describe('SessionManager — gateway catch logs structured metadata without mess
       async *send(_msg: string): RunnerStream {
         throw apiErr;
         // eslint-disable-next-line @typescript-eslint/no-unreachable
-        yield { type: 'text', text: 'never' };
+        yield { type: 'post_reply', text: 'never' };
       }
       async dispose(): Promise<void> {}
     }
@@ -3457,7 +3457,7 @@ describe('SessionManager — drain catch: msg_too_long runner error now yields g
       async *send(_msg: string): RunnerStream {
         throw slackErr;
         // eslint-disable-next-line @typescript-eslint/no-unreachable
-        yield { type: 'text', text: 'never' };
+        yield { type: 'post_reply', text: 'never' };
       }
       async dispose(): Promise<void> {}
     }
@@ -3501,7 +3501,7 @@ describe('SessionManager — drain catch: msg_too_long runner error now yields g
       async *send(_msg: string): RunnerStream {
         throw genericErr;
         // eslint-disable-next-line @typescript-eslint/no-unreachable
-        yield { type: 'text', text: 'never' };
+        yield { type: 'post_reply', text: 'never' };
       }
       async dispose(): Promise<void> {}
     }
@@ -3534,7 +3534,7 @@ describe('SessionManager — long reply file-forward (tryUpdateOrFile)', () => {
     const slack = new FakeSlackClient();
     const shortText = 'a'.repeat(SLACK_INLINE_LIMIT);
     const factory = new FakeRunnerFactory([
-      [{ type: 'text', text: shortText }] as RunnerEvent[],
+      [{ type: 'post_reply', text: shortText }] as RunnerEvent[],
     ]);
     const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
 
@@ -3552,7 +3552,7 @@ describe('SessionManager — long reply file-forward (tryUpdateOrFile)', () => {
     const slack = new FakeSlackClient();
     const longText = 'x'.repeat(SLACK_INLINE_LIMIT + 1000);
     const factory = new FakeRunnerFactory([
-      [{ type: 'text', text: longText }] as RunnerEvent[],
+      [{ type: 'post_reply', text: longText }] as RunnerEvent[],
     ]);
     const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
 
@@ -3588,7 +3588,7 @@ describe('SessionManager — long reply file-forward (tryUpdateOrFile)', () => {
         // First (and only) turn: emit approval_requested (sets pendingApproval) then a long
         // text reply — text branch sees pendingApproval.kind === 'build_spec' and wraps it.
         yield { type: 'approval_requested', approvalId: 'appr-1', prompt: 'SPEC: short', specRef: 'SPEC: short' };
-        yield { type: 'text', text: longAgentText };
+        yield { type: 'post_reply', text: longAgentText };
       }
       async dispose(): Promise<void> {}
     }
@@ -3632,7 +3632,7 @@ describe('SessionManager — long reply file-forward (tryUpdateOrFile)', () => {
 
     const longText = 'z'.repeat(SLACK_INLINE_LIMIT + 100);
     const factory = new FakeRunnerFactory([
-      [{ type: 'text', text: longText }] as RunnerEvent[],
+      [{ type: 'post_reply', text: longText }] as RunnerEvent[],
     ]);
     const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
 
@@ -3735,7 +3735,7 @@ async function runTextTurn(
 ): Promise<FakeSlackClient> {
   const slack = new FakeSlackClient();
   setup?.(slack);
-  const factory = new FakeRunnerFactory([[{ type: 'text', text }] as RunnerEvent[]]);
+  const factory = new FakeRunnerFactory([[{ type: 'post_reply', text }] as RunnerEvent[]]);
   const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
   await manager.enqueueNew('TEAM:C:T', { message: 'hi', channel: 'C', threadTs: 'T' });
   await new Promise<void>((r) => setTimeout(r, 20));

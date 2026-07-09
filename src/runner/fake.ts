@@ -30,7 +30,7 @@ export class FakeRunner implements SessionRunner {
     const idx = this.turnIndex++;
     const turn = this.script[idx];
 
-    // Default behaviour (no script): emit one status, then usage, then final echo text
+    // Default behaviour (no script): emit one status, then usage, then final post_reply
     const defaultEvents: RunnerEvent[] = [
       { type: 'status', text: 'processing…' },
       {
@@ -41,7 +41,7 @@ export class FakeRunner implements SessionRunner {
         cacheReadTokens: 0,
         cacheCreationTokens: 0,
       },
-      { type: 'text', text: `Echo: ${message}` },
+      { type: 'post_reply', text: `Echo: ${message}` },
     ];
 
     async function* gen(): RunnerStream {

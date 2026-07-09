@@ -8,7 +8,11 @@ export type ProtocolSkipReason = 'json_parse' | 'decision_invalid';
 export type RunnerEvent =
   | { type: 'status'; text: string }   // progress note (tool use etc.)
   | { type: 'file'; name: string; data: Buffer }  // file produced during the turn
-  | { type: 'text'; text: string }     // final assistant text for this turn
+  // gateway-internal: the runner's post_reply coordinator asked the gateway to deliver this
+  // turn's reply via deliverReply. The drain loop services it and feeds a PostReplyOutcome
+  // back via next(). Never crosses the container boundary as-is — the wire protocol uses
+  // request_post_reply/post_reply_result.
+  | { type: 'post_reply'; text: string }
   | { type: 'await_approval'; prompt: string }  // gateway-side gate: pause, post `prompt`, await a reply
   // gateway-internal: the runner's build_spec tool asked the gateway to collect a human decision,
   // but the turn itself continues and ends normally. The manager stores the approval id and routes
@@ -49,6 +53,13 @@ export type RunnerEvent =
   // repo-oneshot blueprint. The manager checks the original requestor's recorded opt-in
   // before creating a one-shot runner, then feeds an ExecOutcome back via next().
   | { type: 'run_exec'; host: ExecHost; repo: string; instruction: string };
+
+/**
+ * The outcome of a reply delivery. Fed back into the runner via `next(postReplyOutcome)` after
+ * `deliverReply` completes (symmetric to BuildOutcome for run_build). Gateway-internal only.
+ * `retry`/`reason` are wired end-to-end for Phase 2b but are never set by the gateway in Phase 2a.
+ */
+export type PostReplyOutcome = { ok: boolean; retry?: boolean; reason?: string };
 
 /**
  * The value the gateway feeds back into a run parked at an `await_approval` gate
@@ -106,7 +117,7 @@ export interface RunnerSendOptions {
  * value can thread (via `yield*`) from the gateway down through the orchestrator and
  * blueprint into the parked node. Non-gate/non-build/non-exec runs never read it.
  */
-export type RunnerStream = AsyncGenerator<RunnerEvent, void, GateResume | BuildOutcome | ExecOutcome | undefined>;
+export type RunnerStream = AsyncGenerator<RunnerEvent, void, GateResume | BuildOutcome | ExecOutcome | PostReplyOutcome | undefined>;
 
 export interface SessionRunner {
   /** Send one user message; yields events until the turn completes. */

@@ -116,17 +116,17 @@ describe('DockerRunner — serviceDispatch helper behavior', () => {
 
     // Send a request_provision WITHOUT an id — this should be logged and skipped.
     fake.writeOut(JSON.stringify({ type: 'request_provision', name: 'python' }));
-    // Then send the normal turn-ending text.
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'still running' }));
+    // Then send the normal turn-ending request_post_reply.
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'still running' }));
 
-    // The first yielded event should be the text (skip produced no event or result write).
+    // The first yielded event should be the post_reply (skip produced no event or result write).
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'still running' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'still running' });
 
     // No provision_result should have been written to stdin.
     expect(fake.stdinLines.some((l) => l.includes('provision_result'))).toBe(false);
 
-    expect((await iter.next()).done).toBe(true);
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('(b) stdin becomes non-writable after the service call: yields runner_error and terminates', async () => {
