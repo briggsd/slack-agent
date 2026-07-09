@@ -185,17 +185,17 @@ describe('DockerRunner — heartbeat resets idle deadline', () => {
     // Wait for the user_message to be written to stdin
     const turnId = await turnIdPromise;
 
-    // Pre-queue heartbeats + text (all land in lineQueue, returned immediately by nextLineWithTimeout)
+    // Pre-queue heartbeats + request_post_reply (all land in lineQueue, returned immediately by nextLineWithTimeout)
     fake.writeOut(JSON.stringify({ type: 'heartbeat', id: turnId }));
     fake.writeOut(JSON.stringify({ type: 'heartbeat', id: turnId }));
     fake.writeOut(JSON.stringify({ type: 'heartbeat', id: turnId }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId, text: 'done!' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId, text: 'done!' }));
 
     const events = await genPromise;
 
-    // Should complete with text event (no timeout)
+    // Should complete with post_reply event (no timeout)
     expect(events).toHaveLength(1);
-    expect(events[0]).toEqual({ type: 'text', text: 'done!' });
+    expect(events[0]).toEqual({ type: 'post_reply', text: 'done!' });
   });
 
   it('heartbeat is NOT forwarded — no heartbeat or extra status event emitted', async () => {
@@ -228,18 +228,18 @@ describe('DockerRunner — heartbeat resets idle deadline', () => {
     const genPromise = collectEvents(runner, 'ping');
     const turnId = await turnIdPromise;
 
-    // Send a heartbeat followed by a status and text — all should be seen correctly.
+    // Send a heartbeat followed by a status and request_post_reply — all should be seen correctly.
     fake.writeOut(JSON.stringify({ type: 'heartbeat', id: turnId }));
     fake.writeOut(JSON.stringify({ type: 'status', id: turnId, text: 'working' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId, text: 'result' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId, text: 'result' }));
 
     const events = await genPromise;
 
-    // heartbeat is consumed silently — only status + text should surface
+    // heartbeat is consumed silently — only status + post_reply should surface
     const types = events.map((e) => e['type']);
     expect(types).not.toContain('heartbeat');
-    // Exactly: status, text
-    expect(types).toEqual(['status', 'text']);
+    // Exactly: status, post_reply
+    expect(types).toEqual(['status', 'post_reply']);
   });
 });
 
@@ -365,11 +365,11 @@ describe('DockerRunner — heartbeat resets match request_* deadline behaviour',
     const turnId = await turnIdPromise;
 
     // The clock stays at 0 throughout — remaining will always be positive.
-    // Send heartbeat + text to verify the turn completes without timeout.
+    // Send heartbeat + request_post_reply to verify the turn completes without timeout.
     fake.writeOut(JSON.stringify({ type: 'heartbeat', id: turnId }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId, text: 'ok' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId, text: 'ok' }));
 
     const events = await genPromise;
-    expect(events).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(events).toEqual([{ type: 'post_reply', text: 'ok' }]);
   });
 });

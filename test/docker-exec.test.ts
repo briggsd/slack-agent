@@ -115,9 +115,9 @@ describe('DockerRunner — request_exec round-trip', () => {
       prUrl: 'https://github.com/owner/repo/pull/1',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'done' });
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'done' });
   });
 
   it('malformed request_exec writes malformed exec_result and does not yield run_exec', async () => {
@@ -127,10 +127,10 @@ describe('DockerRunner — request_exec round-trip', () => {
     await tick();
 
     fake.writeOut(JSON.stringify({ type: 'request_exec', id: 'exec-2', host: 'github', repo: 'owner/repo' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
     const execResultLine = fake.stdinLines.find((l) => l.includes('exec_result'));
     expect(execResultLine).toBeDefined();
     expect(JSON.parse(execResultLine ?? '{}')).toEqual({

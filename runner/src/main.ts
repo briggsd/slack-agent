@@ -2,7 +2,7 @@
  * Runner container entry point.
  *
  * Reads NDJSON from stdin line-by-line (UserMessage).
- * Writes NDJSON to stdout (ReadyMessage | StatusMessage | UsageMessage | TextMessage | ErrorMessage).
+ * Writes NDJSON to stdout (ReadyMessage | StatusMessage | UsageMessage | RequestPostReplyMessage | ErrorMessage).
  * All logs go to stderr only — never to stdout.
  *
  * Session-ID persistence: on first turn the SDK emits a system/init message
@@ -41,6 +41,8 @@ import { ProvisionCoordinator } from './provision.js';
 import type { ProvisionInput, ProvisionOutcome } from './provision.js';
 import { ReadIssueCoordinator } from './read-issue.js';
 import type { ReadIssueInput, ReadIssueOutcome } from './read-issue.js';
+import { PostReplyCoordinator } from './post-reply.js';
+import type { PostReplyInput, PostReplyOutcome } from './post-reply.js';
 import type { RunChecksKind, RunnerErrorClass } from './protocol.js';
 
 /**
@@ -724,6 +726,19 @@ export async function runLoop(opts: {
     });
   });
 
+  // The post_reply coordinator. The final step of each successful turn: instead of emitting
+  // a fire-and-forget `text` line, processTurn calls postReplyCoordinator.requestPostReply
+  // which emits `request_post_reply` and blocks until the gateway answers with
+  // `post_reply_result`. Inbound post_reply_result lines are routed by the dispatcher below.
+  const postReplyCoordinator = new PostReplyCoordinator((input) => {
+    const msg: RunnerToGatewayMessage = {
+      type: 'request_post_reply',
+      id: input.id,    // echoes the user_message turn id
+      text: input.text,
+    };
+    emit(msg);
+  });
+
   // Signal readiness
   emit({ type: 'ready' });
 
@@ -814,6 +829,12 @@ export async function runLoop(opts: {
           }
           return;
         }
+        if (parsed.kind === 'post_reply_result') {
+          if (!postReplyCoordinator.handleResult(parsed.msg)) {
+            log(`post_reply_result for unknown id ${parsed.msg.id} — ignored`);
+          }
+          return;
+        }
         if (parsed.kind === 'user') {
           turnQueue.push(parsed.msg);
           signal();
@@ -844,6 +865,7 @@ export async function runLoop(opts: {
     checksCoordinator.failAllPending();
     provisionCoordinator.failAllPending();
     readIssueCoordinator.failAllPending();
+    postReplyCoordinator.failAllPending();
     signal();
   });
 
@@ -862,6 +884,7 @@ export async function runLoop(opts: {
   const runChecks = (input: ChecksInput): Promise<ChecksOutcome> => checksCoordinator.requestChecks(input);
   const provisionRuntime = (input: ProvisionInput): Promise<ProvisionOutcome> => provisionCoordinator.requestProvision(input);
   const readIssue = (input: ReadIssueInput): Promise<ReadIssueOutcome> => readIssueCoordinator.requestReadIssue(input);
+  const postReply = (input: PostReplyInput): Promise<PostReplyOutcome> => postReplyCoordinator.requestPostReply(input);
 
   // Drain turns serially. A turn holds the loop until its SDK stream completes; verdicts for
   // an in-flight gate are delivered concurrently by the listener above, not from here.
@@ -896,6 +919,7 @@ export async function runLoop(opts: {
       commentPr,
       runChecks,
       readIssue,
+      postReply,
       reportVerification: async (turnId, input) => {
         const decision: RunnerToGatewayMessage = {
           type: 'decision',
@@ -936,6 +960,7 @@ async function processTurn(
     commentPr: (input: PrCommentInput) => Promise<PrCommentOutcome>;
     runChecks: (input: ChecksInput) => Promise<ChecksOutcome>;
     readIssue: (input: ReadIssueInput) => Promise<ReadIssueOutcome>;
+    postReply: (input: PostReplyInput) => Promise<PostReplyOutcome>;
     reportVerification: (turnId: string, input: VerificationInput) => Promise<void>;
     provisionRuntime: (input: ProvisionInput) => Promise<ProvisionOutcome>;
     /** Clock seam for heartbeat throttle tests. Default: Date.now. */
@@ -1121,7 +1146,11 @@ async function processTurn(
     } else if (resultText !== null) {
       // Scan workspace for files written during this turn (success only)
       await emitNewFiles(id, turnStartMs, deps.listFiles, deps.readBinaryFile);
-      emit({ type: 'text', id, text: resultText });
+      // Phase 2a: request the gateway to deliver this turn's reply and await acknowledgement.
+      // The gateway posts via deliverReply and feeds back a PostReplyOutcome; in Phase 2a
+      // the outcome is informational only (no re-query loop yet).
+      // `id` echoes the user_message turn id so the gateway can correlate the delivery.
+      await deps.postReply({ id, text: resultText });
     } else {
       emit({ type: 'error', id, message: 'no result received from SDK', errorClass: 'no_result' });
     }

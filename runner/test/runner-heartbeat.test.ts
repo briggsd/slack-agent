@@ -131,13 +131,27 @@ async function runWithMessage(
   const input = new PassThrough();
   const outputs: CollectedLine[] = [];
 
+  // Auto-ack request_post_reply so the turn completes, then push EOF.
+  // The heartbeat tests send one user_message so we expect exactly one ack.
+  let hbAcked = false;
   vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown): boolean => {
     const str = typeof chunk === 'string' ? chunk : String(chunk);
     for (const line of str.split('\n')) {
       const trimmed = line.trim();
       if (trimmed !== '') {
         try {
-          outputs.push(JSON.parse(trimmed) as CollectedLine);
+          const parsed = JSON.parse(trimmed) as CollectedLine;
+          outputs.push(parsed);
+          if (parsed.type === 'request_post_reply' && typeof parsed.id === 'string' && !hbAcked) {
+            hbAcked = true;
+            const ack = JSON.stringify({ type: 'post_reply_result', id: parsed.id, ok: true });
+            input.push(ack + '\n');
+            input.push(null); // EOF after the single turn completes
+          } else if (parsed.type === 'error' && !hbAcked) {
+            // Error path (e.g. SDK error) — push EOF so runLoop can exit
+            hbAcked = true;
+            input.push(null);
+          }
         } catch {
           // ignore non-JSON
         }
@@ -155,7 +169,7 @@ async function runWithMessage(
     });
 
     input.push(JSON.stringify({ type: 'user_message', id: 'msg-hb-1', text: 'hello' }) + '\n');
-    input.push(null);
+    // EOF is pushed by the spy after the post_reply ack (or error)
 
     await loopPromise;
   } finally {
@@ -263,15 +277,15 @@ describe('runner heartbeat — stream_event throttling', () => {
       clock,
     );
 
-    // stream_event must not leak partial content as status or text
+    // stream_event must not leak partial content as status or request_post_reply
     const statusEvents = outputs.filter((o) => o['type'] === 'status');
-    const textEvents = outputs.filter((o) => o['type'] === 'text');
+    const replyEvents = outputs.filter((o) => o['type'] === 'request_post_reply');
     const heartbeatEvents = outputs.filter((o) => o['type'] === 'heartbeat');
 
     expect(statusEvents).toHaveLength(0);              // no partial content forwarded as status
     expect(heartbeatEvents).toHaveLength(1);           // one throttled heartbeat
-    expect(textEvents).toHaveLength(1);                // final text unchanged
-    expect(textEvents[0]?.['text']).toBe('the final text');
+    expect(replyEvents).toHaveLength(1);               // final reply request emitted
+    expect(replyEvents[0]?.['text']).toBe('the final text');
   });
 
   it('heartbeat carries no content — only type and id fields', async () => {

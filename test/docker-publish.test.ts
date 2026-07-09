@@ -164,10 +164,10 @@ describe('DockerRunner — request_publish round-trip', () => {
     });
 
     const e3Promise = iter.next();
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     const e3 = await e3Promise;
-    expect(e3.value).toEqual({ type: 'text', text: 'done' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e3.value).toEqual({ type: 'post_reply', text: 'done' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('request_publish with publishService returning ok:false writes publish_result{ok:false}', async () => {
@@ -194,10 +194,10 @@ describe('DockerRunner — request_publish round-trip', () => {
       reason: 'push failed',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'reported failure' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'reported failure' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'reported failure' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'reported failure' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('no publishService wired → publish_result{ok:false, reason:"publish unavailable"}', async () => {
@@ -222,10 +222,10 @@ describe('DockerRunner — request_publish round-trip', () => {
       reason: 'publish unavailable',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'ok' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'ok' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'ok' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'ok' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('malformed request_publish (has id but no repo) writes malformed result and does not call service', async () => {
@@ -237,10 +237,10 @@ describe('DockerRunner — request_publish round-trip', () => {
     await tick();
 
     fake.writeOut(JSON.stringify({ type: 'request_publish', id: 'publish-4' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
 
     const publishResultLine = fake.stdinLines.find((l) => l.includes('publish_result'));
     expect(publishResultLine).toBeDefined();
@@ -262,10 +262,10 @@ describe('DockerRunner — request_publish round-trip', () => {
     await tick();
 
     fake.writeOut(JSON.stringify({ type: 'request_publish', id: 'publish-5', repo: 'owner/repo', body: { nope: true } }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
 
     const publishResultLine = fake.stdinLines.find((l) => l.includes('publish_result'));
     expect(publishResultLine).toBeDefined();

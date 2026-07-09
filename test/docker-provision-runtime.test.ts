@@ -114,9 +114,9 @@ describe('DockerRunner — request_provision round-trip', () => {
     });
     expect(runtimeProvisionService.provisions).toEqual([{ name: 'python', volume: 'slackbot-ws-test' }]);
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     const e2 = await e2Promise;
-    expect(e2.value).toEqual({ type: 'text', text: 'done' });
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'done' });
   });
 
   it('service refusal writes provision_result{ok:false}', async () => {
@@ -140,7 +140,7 @@ describe('DockerRunner — request_provision round-trip', () => {
       error: 'runtime not available',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     await e2Promise;
   });
 
@@ -153,10 +153,10 @@ describe('DockerRunner — request_provision round-trip', () => {
     await tick();
 
     fake.writeOut(JSON.stringify({ type: 'request_provision', name: 'python' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
     expect(fake.stdinLines.some((line) => line.includes('provision_result'))).toBe(false);
     expect(runtimeProvisionService.provisions).toHaveLength(0);
   });
@@ -170,10 +170,10 @@ describe('DockerRunner — request_provision round-trip', () => {
     await tick();
 
     fake.writeOut(JSON.stringify({ type: 'request_provision', id: 'provision-3', name: 42 }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done' });
     const provisionResultLine = fake.stdinLines.find((line) => line.includes('provision-3'));
     expect(JSON.parse(provisionResultLine ?? '{}')).toEqual({
       type: 'provision_result',

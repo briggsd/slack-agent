@@ -85,9 +85,9 @@ describe('DockerRunner — decision dispatch + protocol skips', () => {
     });
 
     const second = iter.next();
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
-    expect((await second).value).toEqual({ type: 'text', text: 'done' });
-    expect((await iter.next()).done).toBe(true);
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
+    expect((await second).value).toEqual({ type: 'post_reply', text: 'done' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('skips a malformed decision line (treat container output as data) and keeps draining', async () => {
@@ -105,12 +105,12 @@ describe('DockerRunner — decision dispatch + protocol skips', () => {
       verdict: 'maybe',
       rationale: 'not a real verdict',
     }));
-    // The protocol_skip event surfaces first, then the terminal text.
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    // The protocol_skip event surfaces first, then the terminal post_reply.
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
     expect((await first).value).toEqual({ type: 'protocol_skip', reason: 'decision_invalid', bytes: expect.any(Number) });
-    expect((await iter.next()).value).toEqual({ type: 'text', text: 'done' });
-    expect((await iter.next()).done).toBe(true);
+    expect((await iter.next()).value).toEqual({ type: 'post_reply', text: 'done' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('yields a protocol_skip (json_parse) for an unparseable line and then drains normally', async () => {
@@ -131,10 +131,10 @@ describe('DockerRunner — decision dispatch + protocol skips', () => {
     });
     expect((firstResult.value as { bytes: number }).bytes).toBeGreaterThan(0);
 
-    // Turn still drains to terminal text after the skip.
+    // Turn still drains to terminal post_reply after the skip.
     const second = iter.next();
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
-    expect((await second).value).toEqual({ type: 'text', text: 'done' });
-    expect((await iter.next()).done).toBe(true);
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
+    expect((await second).value).toEqual({ type: 'post_reply', text: 'done' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 });

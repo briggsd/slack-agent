@@ -174,7 +174,7 @@ describe('DockerRunner — ready handshake', () => {
 // ── Message round-trip ────────────────────────────────────────────────────────
 
 describe('DockerRunner — send/receive', () => {
-  it('writes user_message to stdin and yields text event', async () => {
+  it('writes user_message to stdin and yields post_reply event', async () => {
     const { runner, fake } = await makeReadyRunner();
 
     const gen = runner.send('hello');
@@ -191,12 +191,12 @@ describe('DockerRunner — send/receive', () => {
     expect(sent.type).toBe('user_message');
     expect(sent.text).toBe('hello');
 
-    // Simulate runner responding
-    fake.writeOut(JSON.stringify({ type: 'text', id: sent.id, text: 'world' }));
+    // Simulate runner requesting reply delivery
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'world' }));
 
     const result = await nextPromise;
-    expect(result.value).toEqual({ type: 'text', text: 'world' });
-    expect((await iter.next()).done).toBe(true);
+    expect(result.value).toEqual({ type: 'post_reply', text: 'world' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('yields interleaved status events then text', async () => {
@@ -212,7 +212,7 @@ describe('DockerRunner — send/receive', () => {
 
     fake.writeOut(JSON.stringify({ type: 'status', id: sent.id, text: 'thinking' }));
     fake.writeOut(JSON.stringify({ type: 'status', id: sent.id, text: 'searching' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: sent.id, text: 'done!' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'done!' }));
 
     const e1 = await e1Promise;
     expect(e1.value).toEqual({ type: 'status', text: 'thinking' });
@@ -221,9 +221,9 @@ describe('DockerRunner — send/receive', () => {
     expect(e2.value).toEqual({ type: 'status', text: 'searching' });
 
     const e3 = await iter.next();
-    expect(e3.value).toEqual({ type: 'text', text: 'done!' });
+    expect(e3.value).toEqual({ type: 'post_reply', text: 'done!' });
 
-    expect((await iter.next()).done).toBe(true);
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('yields error event on runner error response', async () => {
@@ -314,9 +314,9 @@ describe('DockerRunner — send/receive', () => {
     const originalContent = 'hello from file';
     const data_base64 = Buffer.from(originalContent, 'utf-8').toString('base64');
 
-    // Emit file message then text message
+    // Emit file message then request_post_reply message
     fake.writeOut(JSON.stringify({ type: 'file', id: sent.id, name: 'output.txt', data_base64, size: 15 }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: sent.id, text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'done' }));
 
     const e1 = await e1Promise;
     expect(e1.value).toMatchObject({ type: 'file', name: 'output.txt' });
@@ -326,8 +326,8 @@ describe('DockerRunner — send/receive', () => {
     expect(fileEvent.data.toString('utf-8')).toBe(originalContent);
 
     const e2 = await iter.next();
-    expect(e2.value).toEqual({ type: 'text', text: 'done' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'done' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('emits status (not crash) on malformed base64 in file message', async () => {
@@ -341,23 +341,24 @@ describe('DockerRunner — send/receive', () => {
 
     const sent = JSON.parse(fake.stdinLines[0] ?? '{}') as { type: string; id: string };
 
-    // Emit a file message with bad base64, then text
+    // Emit a file message with bad base64, then request_post_reply
     // Note: Buffer.from with 'base64' is actually very lenient and may not throw;
     // the test verifies the guard path doesn't crash and the turn still completes.
     fake.writeOut(JSON.stringify({ type: 'file', id: sent.id, name: 'bad.bin', data_base64: '!!!notbase64!!!', size: 0 }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: sent.id, text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'done' }));
 
-    // Collect all events
+    // Collect all events; feed back ok:true when we see a post_reply so the turn completes.
     const events: unknown[] = [];
     let next = await e1Promise;
     while (!next.done) {
       events.push(next.value);
-      next = await iter.next();
+      const val = next.value as { type: string };
+      next = val.type === 'post_reply' ? await iter.next({ ok: true }) : await iter.next();
     }
 
-    // Should not crash; should eventually yield the text event
-    const textEvent = events.find((e) => (e as { type: string }).type === 'text');
-    expect(textEvent).toBeDefined();
+    // Should not crash; should eventually yield the post_reply event
+    const replyEvent = events.find((e) => (e as { type: string }).type === 'post_reply');
+    expect(replyEvent).toBeDefined();
   });
 });
 
@@ -375,7 +376,7 @@ describe('DockerRunner — usage field coercion at trust boundary', () => {
 
     const sent = JSON.parse(fake.stdinLines[0] ?? '{}') as { type: string; id: string };
 
-    // Emit a usage message with malformed fields, then text to terminate the turn.
+    // Emit a usage message with malformed fields, then request_post_reply to terminate the turn.
     fake.writeOut(JSON.stringify({
       type: 'usage',
       id: sent.id,
@@ -385,7 +386,7 @@ describe('DockerRunner — usage field coercion at trust boundary', () => {
       cacheReadTokens: Infinity, // JSON.stringify(Infinity) → null, so non-number → 0
       cacheCreationTokens: -0.1, // negative → 0
     }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: sent.id, text: 'ok' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'ok' }));
 
     const e1 = await e1Promise;
     expect(e1.value).toMatchObject({
@@ -398,8 +399,8 @@ describe('DockerRunner — usage field coercion at trust boundary', () => {
     });
 
     const e2 = await iter.next();
-    expect(e2.value).toEqual({ type: 'text', text: 'ok' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'ok' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('passes through well-formed usage fields and rounds fractional values', async () => {
@@ -422,7 +423,7 @@ describe('DockerRunner — usage field coercion at trust boundary', () => {
       cacheReadTokens: 0,
       cacheCreationTokens: 200,
     }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: sent.id, text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'done' }));
 
     const e1 = await e1Promise;
     expect(e1.value).toMatchObject({
@@ -435,8 +436,8 @@ describe('DockerRunner — usage field coercion at trust boundary', () => {
     });
 
     const e2 = await iter.next();
-    expect(e2.value).toEqual({ type: 'text', text: 'done' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'done' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 });
 
@@ -469,7 +470,7 @@ describe('DockerRunner — NDJSON framing with chunk splits', () => {
     await new Promise((r) => setTimeout(r, 10));
 
     const sent = JSON.parse(fake.stdinLines[0] ?? '{}') as { type: string; id: string };
-    const textMsg = JSON.stringify({ type: 'text', id: sent.id, text: 'split response' });
+    const textMsg = JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'split response' });
 
     // Deliver in three chunks
     fake.stdout.push(textMsg.slice(0, 10));
@@ -479,7 +480,7 @@ describe('DockerRunner — NDJSON framing with chunk splits', () => {
     fake.stdout.push(textMsg.slice(20) + '\n');
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'split response' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'split response' });
   });
 });
 
@@ -748,7 +749,7 @@ describe('DockerRunner — per-turn cost ceiling (PER_TURN_COST_CEILING_MICRO_US
       cacheReadTokens: 0,
       cacheCreationTokens: 0,
     }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: sent.id, text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'done' }));
 
     const e1 = await e1Promise;
     expect(e1.value).toMatchObject({
@@ -781,7 +782,7 @@ describe('DockerRunner — per-turn cost ceiling (PER_TURN_COST_CEILING_MICRO_US
       cacheReadTokens: 5,
       cacheCreationTokens: 10,
     }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: sent.id, text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'done' }));
 
     const e1 = await e1Promise;
     expect(e1.value).toMatchObject({
@@ -810,7 +811,7 @@ describe('DockerRunner — per-turn cost ceiling (PER_TURN_COST_CEILING_MICRO_US
       cacheReadTokens: 0,
       cacheCreationTokens: 0,
     }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: sent.id, text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: sent.id, text: 'done' }));
 
     const e1 = await e1Promise;
     expect(e1.value).toMatchObject({
@@ -840,7 +841,7 @@ describe('DockerRunner — commit gate translation', () => {
 
     const firstTurnId = turnId(fake);
     fake.writeOut(JSON.stringify({ type: 'request_approval', id: 'appr-1', specRef: 'SPEC: do X' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: firstTurnId, text: 'approval requested' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: firstTurnId, text: 'approval requested' }));
 
     const e1 = await e1Promise;
     expect(e1.value).toEqual({
@@ -851,8 +852,8 @@ describe('DockerRunner — commit gate translation', () => {
     });
     expect(fake.stdinLines.some((l) => l.includes('approval_verdict'))).toBe(false);
     const e2 = await iter.next();
-    expect(e2.value).toEqual({ type: 'text', text: 'approval requested' });
-    expect((await iter.next()).done).toBe(true);
+    expect(e2.value).toEqual({ type: 'post_reply', text: 'approval requested' });
+    expect((await iter.next({ ok: true })).done).toBe(true);
   });
 
   it('send(..., { approval }) writes approval_verdict before the next user_message', async () => {
@@ -877,9 +878,9 @@ describe('DockerRunner — commit gate translation', () => {
       text: 'build a thing',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'revised' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'revised' }));
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'revised' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'revised' });
   });
 
   it('send(..., { approval }) supports approval without feedback too', async () => {
@@ -895,9 +896,9 @@ describe('DockerRunner — commit gate translation', () => {
       specRef: 'SPEC: do X',
       approved: true,
     });
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'built' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'built' }));
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'built' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'built' });
   });
 
   it('fails the turn if stdin is gone before approval control and user_message can be written', async () => {
@@ -919,10 +920,10 @@ describe('DockerRunner — commit gate translation', () => {
     const e1Promise = iter.next();
     await tick();
     fake.writeOut(JSON.stringify({ type: 'request_approval', id: 'appr-5' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done anyway' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done anyway' }));
 
     const e1 = await e1Promise;
-    expect(e1.value).toEqual({ type: 'text', text: 'done anyway' });
+    expect(e1.value).toEqual({ type: 'post_reply', text: 'done anyway' });
     expect(fake.stdinLines.some((l) => l.includes('approval_verdict'))).toBe(false);
   });
 });
@@ -960,7 +961,7 @@ describe('SessionManager + DockerRunner — commit gate end-to-end', () => {
 
     // The container raises the commit gate from inside the turn.
     fake.writeOut(JSON.stringify({ type: 'request_approval', id: 'appr-9', specRef: 'SPEC: ship it' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: firstTurnId, text: 'APPROVAL REQUESTED' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: firstTurnId, text: 'APPROVAL REQUESTED' }));
     await tick();
 
     // (a) The prompt is posted, but the first turn is allowed to complete.
@@ -1004,7 +1005,7 @@ describe('SessionManager + DockerRunner — commit gate end-to-end', () => {
 
     // The second turn completes after approval.
     const secondTurnId = (JSON.parse(fake.stdinLines[verdictIndex + 1] ?? '{}') as { id: string }).id;
-    fake.writeOut(JSON.stringify({ type: 'text', id: secondTurnId, text: 'shipped' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: secondTurnId, text: 'shipped' }));
     await tick();
     expect(slack.updates.some((u) => u.text === 'shipped')).toBe(true);
   });

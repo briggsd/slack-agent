@@ -147,8 +147,8 @@ describe('DockerRunner — request_read_issue round-trip', () => {
       number: 42,
     }]);
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
-    expect((await e2Promise).value).toEqual({ type: 'text', text: 'done' });
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
+    expect((await e2Promise).value).toEqual({ type: 'post_reply', text: 'done' });
   });
 
   it('request_read_issue failure writes read_issue_result{ok:false}', async () => {
@@ -179,8 +179,8 @@ describe('DockerRunner — request_read_issue round-trip', () => {
       reason: 'Not Found',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'reported failure' }));
-    expect((await e2Promise).value).toEqual({ type: 'text', text: 'reported failure' });
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'reported failure' }));
+    expect((await e2Promise).value).toEqual({ type: 'post_reply', text: 'reported failure' });
   });
 
   it('request_read_issue with no service wired writes unavailable result', async () => {
@@ -209,8 +209,8 @@ describe('DockerRunner — request_read_issue round-trip', () => {
       reason: 'read_issue unavailable',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
-    expect((await e2Promise).value).toEqual({ type: 'text', text: 'done' });
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
+    expect((await e2Promise).value).toEqual({ type: 'post_reply', text: 'done' });
   });
 
   it('malformed request_read_issue (missing id) is skipped without calling service', async () => {
@@ -223,9 +223,9 @@ describe('DockerRunner — request_read_issue round-trip', () => {
 
     // No 'id' field — should be skipped
     fake.writeOut(JSON.stringify({ type: 'request_read_issue', host: 'github', repo: 'owner/repo', number: 1 }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
-    expect((await e1Promise).value).toEqual({ type: 'text', text: 'done' });
+    expect((await e1Promise).value).toEqual({ type: 'post_reply', text: 'done' });
     expect(readIssueService.requests).toHaveLength(0);
   });
 
@@ -244,9 +244,9 @@ describe('DockerRunner — request_read_issue round-trip', () => {
       repo: 'owner/repo',
       number: 1,
     }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
-    expect((await e1Promise).value).toEqual({ type: 'text', text: 'done' });
+    expect((await e1Promise).value).toEqual({ type: 'post_reply', text: 'done' });
     const resultLine = fake.stdinLines.find((l) => l.includes('read_issue_result'));
     expect(JSON.parse(resultLine ?? '{}')).toEqual({
       type: 'read_issue_result',

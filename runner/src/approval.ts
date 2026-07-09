@@ -14,6 +14,7 @@ import type {
   BuildResultMessage,
   CloneResultMessage,
   ExecResultMessage,
+  PostReplyResultMessage,
   PublishResultMessage,
   PrEditResultMessage,
   PrCommentResultMessage,
@@ -188,6 +189,7 @@ export type InboundParsed =
   | { kind: 'run_checks_result'; msg: RunChecksResultMessage }
   | { kind: 'provision_result'; msg: ProvisionResultMessage }
   | { kind: 'read_issue_result'; msg: ReadIssueResultMessage }
+  | { kind: 'post_reply_result'; msg: PostReplyResultMessage }
   | { kind: 'bad'; error: string };
 
 /**
@@ -413,6 +415,24 @@ export function parseInbound(line: string): InboundParsed {
       msg = { type: 'read_issue_result', id, ok: false };
     }
     return { kind: 'read_issue_result', msg };
+  }
+  if (obj['type'] === 'post_reply_result') {
+    if (typeof obj['id'] !== 'string' || typeof obj['ok'] !== 'boolean') {
+      return { kind: 'bad', error: 'unexpected post_reply_result shape' };
+    }
+    const ok = obj['ok'];
+    const id = obj['id'];
+    let msg: PostReplyResultMessage;
+    if (typeof obj['retry'] === 'boolean' && typeof obj['reason'] === 'string') {
+      msg = { type: 'post_reply_result', id, ok, retry: obj['retry'], reason: obj['reason'] };
+    } else if (typeof obj['retry'] === 'boolean') {
+      msg = { type: 'post_reply_result', id, ok, retry: obj['retry'] };
+    } else if (typeof obj['reason'] === 'string') {
+      msg = { type: 'post_reply_result', id, ok, reason: obj['reason'] };
+    } else {
+      msg = { type: 'post_reply_result', id, ok };
+    }
+    return { kind: 'post_reply_result', msg };
   }
   return { kind: 'bad', error: 'unknown message type' };
 }

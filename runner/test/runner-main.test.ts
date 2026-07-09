@@ -228,7 +228,20 @@ async function runWithInput(
   const input = new PassThrough();
   const outputs: CollectedOutput = [];
 
-  // Intercept process.stdout.write
+  // Count user_message lines so we know when to push EOF.
+  // Each user_message turn produces one request_post_reply; after each ack we
+  // check whether all turns are done, and only then push null (EOF).
+  const userMessageCount = lines.filter((l) => {
+    try { return (JSON.parse(l) as { type?: string }).type === 'user_message'; } catch { return false; }
+  }).length;
+  let acksRemaining = userMessageCount;
+
+  // Intercept process.stdout.write.
+  // When the runner emits `request_post_reply`, automatically feed back a
+  // `post_reply_result{ok:true}` so the postReply coordinator unblocks.
+  // This mirrors what the real gateway does; without it the coordinator would
+  // block until failAllPending fires on EOF, which races with the emit and can
+  // cause the request_post_reply line to never appear in outputs.
   vi.spyOn(process.stdout, 'write').mockImplementation(
     (chunk: unknown): boolean => {
       const str = typeof chunk === 'string' ? chunk : String(chunk);
@@ -236,7 +249,23 @@ async function runWithInput(
         const trimmed = line.trim();
         if (trimmed !== '') {
           try {
-            outputs.push(JSON.parse(trimmed) as CollectedOutput[0]);
+            const parsed = JSON.parse(trimmed) as CollectedOutput[0];
+            outputs.push(parsed);
+            // Auto-acknowledge post_reply requests so the runner can complete the turn.
+            if (parsed.type === 'request_post_reply' && typeof parsed.id === 'string') {
+              const ack = JSON.stringify({ type: 'post_reply_result', id: parsed.id, ok: true });
+              input.push(ack + '\n');
+              acksRemaining--;
+              if (acksRemaining <= 0) {
+                input.push(null); // EOF after last ack
+              }
+            } else if (parsed.type === 'error' && acksRemaining > 0) {
+              // A turn ended with an error instead of a reply — count it down.
+              acksRemaining--;
+              if (acksRemaining <= 0) {
+                input.push(null); // EOF after last turn finishes
+              }
+            }
           } catch {
             // ignore non-JSON
           }
@@ -261,7 +290,11 @@ async function runWithInput(
     for (const line of lines) {
       input.push(line + '\n');
     }
-    input.push(null); // EOF
+    // If there are no user_message lines (e.g. empty input or error-only tests),
+    // push EOF immediately since there will be no post_reply round-trips.
+    if (userMessageCount === 0) {
+      input.push(null);
+    }
 
     await loopPromise;
   } finally {
@@ -280,7 +313,7 @@ describe('runner main — basic flow', () => {
     expect(output[0]).toEqual({ type: 'ready' });
   });
 
-  it('processes a user_message and emits text', async () => {
+  it('processes a user_message and emits request_post_reply', async () => {
     const sdk = new FakeAgentSdk([
       [makeSdkInit('sess-1'), makeSdkResult('hello back', 'sess-1')],
     ]);
@@ -289,10 +322,10 @@ describe('runner main — basic flow', () => {
       sdk,
     );
 
-    const textEvent = output.find((e) => e.type === 'text');
-    expect(textEvent).toBeDefined();
-    expect(textEvent?.text).toBe('hello back');
-    expect(textEvent?.id).toBe('msg-1');
+    const replyEvent = output.find((e) => e.type === 'request_post_reply');
+    expect(replyEvent).toBeDefined();
+    expect(replyEvent?.text).toBe('hello back');
+    expect(replyEvent?.id).toBe('msg-1');
   });
 
   it('disallows AskUserQuestion — it has no answer channel from the sandbox', async () => {
@@ -416,7 +449,7 @@ describe('runner main — multiple messages', () => {
       sdk,
     );
 
-    const texts = output.filter((e) => e.type === 'text');
+    const texts = output.filter((e) => e.type === 'request_post_reply');
     expect(texts).toHaveLength(2);
     expect(texts[0]?.id).toBe('m1');
     expect(texts[1]?.id).toBe('m2');
@@ -550,11 +583,11 @@ describe('runner main — file detection', () => {
     expect(fileEvent?.data_base64).toBe(content.toString('base64'));
     expect(fileEvent?.size).toBe(content.length);
 
-    // file must appear before the text event
+    // file must appear before the request_post_reply event
     const fileIdx = output.findIndex((e) => e.type === 'file');
-    const textIdx = output.findIndex((e) => e.type === 'text');
+    const replyIdx = output.findIndex((e) => e.type === 'request_post_reply');
     expect(fileIdx).toBeGreaterThanOrEqual(0);
-    expect(textIdx).toBeGreaterThan(fileIdx);
+    expect(replyIdx).toBeGreaterThan(fileIdx);
   });
 
   it('does not emit file event when mtime is older than turn start', async () => {
@@ -800,7 +833,7 @@ describe('runner main — usage measurement', () => {
     expect((usageEvent as { cacheReadTokens?: number })?.cacheReadTokens).toBe(10);
   });
 
-  it('usage event is emitted before the terminal text event (ordering check)', async () => {
+  it('usage event is emitted before the terminal request_post_reply event (ordering check)', async () => {
     const sdk = new FakeAgentSdk([
       [
         makeSdkInit('sess-1'),
@@ -817,9 +850,9 @@ describe('runner main — usage measurement', () => {
     );
 
     const usageIdx = output.findIndex((e) => e.type === 'usage');
-    const textIdx = output.findIndex((e) => e.type === 'text');
+    const replyIdx = output.findIndex((e) => e.type === 'request_post_reply');
     expect(usageIdx).toBeGreaterThanOrEqual(0);
-    expect(textIdx).toBeGreaterThan(usageIdx);
+    expect(replyIdx).toBeGreaterThan(usageIdx);
   });
 
   it('emits a usage event for an error result (errors still cost money)', async () => {
@@ -889,9 +922,9 @@ describe('runner main — usage measurement', () => {
       sdk,
     );
 
-    // The successful result still produced its text...
-    const textEvent = output.find((e) => e.type === 'text');
-    expect((textEvent as { text?: string })?.text).toBe('survived');
+    // The successful result still produced its request_post_reply...
+    const replyEvent = output.find((e) => e.type === 'request_post_reply');
+    expect((replyEvent as { text?: string })?.text).toBe('survived');
     // ...plus a usage event with zeroed token counts (no crash).
     const usageEvent = output.find((e) => e.type === 'usage');
     expect(usageEvent).toBeDefined();
@@ -964,6 +997,34 @@ describe('runner main — commit gate stdin demux', () => {
       },
     });
 
+    // Re-wire the spy to also auto-ack request_post_reply lines.
+    // We expect 2 turns (u1 and u2) so push EOF after the 2nd ack.
+    writeSpy.mockRestore();
+    let gateAcksRemaining = 2;
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown): boolean => {
+      const str = typeof chunk === 'string' ? chunk : String(chunk);
+      for (const piece of str.split('\n')) {
+        const t = piece.trim();
+        if (t !== '') {
+          try {
+            const parsed = JSON.parse(t) as CollectedOutput[0];
+            outputs.push(parsed);
+            if (parsed.type === 'request_post_reply' && typeof parsed.id === 'string') {
+              const ack = JSON.stringify({ type: 'post_reply_result', id: parsed.id, ok: true });
+              input.push(ack + '\n');
+              gateAcksRemaining--;
+              if (gateAcksRemaining <= 0) {
+                input.push(null); // EOF after both turns complete
+              }
+            }
+          } catch {
+            // ignore non-JSON
+          }
+        }
+      }
+      return true;
+    });
+
     const fs = new InMemoryFs();
     try {
       const loopPromise = runLoop({
@@ -985,6 +1046,10 @@ describe('runner main — commit gate stdin demux', () => {
           | undefined;
         return r?.id !== undefined ? r : null;
       });
+
+      // Wait for u1's post_reply_result to be acked (turn 1 completes) before pushing u2.
+      await waitFor(() => outputs.some((o) => o.type === 'request_post_reply' && (o as { text?: string }).text?.startsWith('first-turn:')) ? true : null);
+
       const line: Record<string, unknown> = {
         type: 'approval_verdict',
         id: req.id,
@@ -994,11 +1059,11 @@ describe('runner main — commit gate stdin demux', () => {
       if (decision.feedback !== undefined) line['feedback'] = decision.feedback;
       input.push(JSON.stringify(line) + '\n');
       input.push(JSON.stringify({ type: 'user_message', id: 'u2', text: decision.approved ? 'approve' : 'needs changes' }) + '\n');
-      input.push(null); // EOF
+      // EOF is pushed by the spy after both post_reply acks are seen
 
       await loopPromise;
     } finally {
-      writeSpy.mockRestore();
+      vi.restoreAllMocks();
     }
 
     return { outputs, seenResults };
@@ -1010,8 +1075,8 @@ describe('runner main — commit gate stdin demux', () => {
     const req = outputs.find((o) => o.type === 'request_approval') as { specRef?: string } | undefined;
     expect(req?.specRef).toBe('SPEC TEXT');
     expect(seenResults).toEqual([{ status: 'requested' }, { status: 'approved' }]);
-    expect(outputs.some((o) => o.type === 'text' && o.text === 'first-turn:requested')).toBe(true);
-    expect(outputs.some((o) => o.type === 'text' && o.text === 'second-turn:approved')).toBe(true);
+    expect(outputs.some((o) => o.type === 'request_post_reply' && o.text === 'first-turn:requested')).toBe(true);
+    expect(outputs.some((o) => o.type === 'request_post_reply' && o.text === 'second-turn:approved')).toBe(true);
     expect(outputs.some((o) => o.type === 'error')).toBe(false);
   });
 
@@ -1023,19 +1088,28 @@ describe('runner main — commit gate stdin demux', () => {
       { status: 'rejected', feedback: 'make it faster' },
     ]);
     expect(outputs.filter((o) => o.type === 'request_approval')).toHaveLength(1);
-    expect(outputs.some((o) => o.type === 'text' && o.text === 'second-turn:rejected:make it faster')).toBe(true);
+    expect(outputs.some((o) => o.type === 'request_post_reply' && o.text === 'second-turn:rejected:make it faster')).toBe(true);
   });
 
   it('emits a one-way decision with the active build correlation id when verification is reported', async () => {
     const input = new PassThrough();
     const outputs: CollectedOutput = [];
-    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown): boolean => {
+    // Auto-ack request_post_reply and push EOF when done.
+    let verifyAcked = false;
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown): boolean => {
       const str = typeof chunk === 'string' ? chunk : String(chunk);
       for (const piece of str.split('\n')) {
         const trimmed = piece.trim();
         if (trimmed !== '') {
           try {
-            outputs.push(JSON.parse(trimmed) as CollectedOutput[0]);
+            const parsed = JSON.parse(trimmed) as CollectedOutput[0];
+            outputs.push(parsed);
+            if (parsed.type === 'request_post_reply' && typeof parsed.id === 'string' && !verifyAcked) {
+              verifyAcked = true;
+              const ack = JSON.stringify({ type: 'post_reply_result', id: parsed.id, ok: true });
+              input.push(ack + '\n');
+              input.push(null); // EOF after the single turn completes
+            }
           } catch {
             // ignore non-JSON
           }
@@ -1078,11 +1152,11 @@ describe('runner main — commit gate stdin demux', () => {
         return found?.id !== undefined ? found : null;
       });
       input.push(JSON.stringify({ type: 'build_result', id: buildRequest.id, ok: true }) + '\n');
-      input.push(null);
+      // EOF is pushed by the spy after the post_reply ack
 
       await loopPromise;
     } finally {
-      writeSpy.mockRestore();
+      vi.restoreAllMocks();
     }
 
     expect(outputs.find((o) => o.type === 'decision')).toEqual({

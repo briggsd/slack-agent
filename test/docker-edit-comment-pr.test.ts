@@ -149,8 +149,8 @@ describe('DockerRunner — request_pr_edit/request_pr_comment round-trip', () =>
     });
 
     const e3Promise = iter.next();
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
-    expect((await e3Promise).value).toEqual({ type: 'text', text: 'done' });
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
+    expect((await e3Promise).value).toEqual({ type: 'post_reply', text: 'done' });
   });
 
   it('request_pr_edit failure writes pr_edit_result{ok:false} and yields no event', async () => {
@@ -174,8 +174,8 @@ describe('DockerRunner — request_pr_edit/request_pr_comment round-trip', () =>
       reason: 'edit PR failed',
     });
 
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'reported failure' }));
-    expect((await e2Promise).value).toEqual({ type: 'text', text: 'reported failure' });
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'reported failure' }));
+    expect((await e2Promise).value).toEqual({ type: 'post_reply', text: 'reported failure' });
   });
 
   it('request_pr_comment writes pr_comment_result{ok:true}, calls the service, and yields pr_commented', async () => {
@@ -223,8 +223,8 @@ describe('DockerRunner — request_pr_edit/request_pr_comment round-trip', () =>
     });
 
     const e3Promise = iter.next();
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
-    expect((await e3Promise).value).toEqual({ type: 'text', text: 'done' });
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
+    expect((await e3Promise).value).toEqual({ type: 'post_reply', text: 'done' });
   });
 
   it('malformed request_pr_comment writes malformed result and does not call the service', async () => {
@@ -236,9 +236,9 @@ describe('DockerRunner — request_pr_edit/request_pr_comment round-trip', () =>
     await tick();
 
     fake.writeOut(JSON.stringify({ type: 'request_pr_comment', id: 'pr-comment-2', repo: 'owner/repo', comment: '' }));
-    fake.writeOut(JSON.stringify({ type: 'text', id: turnId(fake), text: 'done' }));
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
 
-    expect((await e1Promise).value).toEqual({ type: 'text', text: 'done' });
+    expect((await e1Promise).value).toEqual({ type: 'post_reply', text: 'done' });
     const resultLine = fake.stdinLines.find((l) => l.includes('pr_comment_result'));
     expect(JSON.parse(resultLine ?? '{}')).toEqual({
       type: 'pr_comment_result',

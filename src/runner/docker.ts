@@ -23,6 +23,7 @@ import type {
   BuildOutcome,
   ExecOutcome,
   GateResume,
+  PostReplyOutcome,
 } from './types.js';
 import type { Profile } from '../profiles/registry.js';
 import type {
@@ -240,7 +241,7 @@ export class DockerRunner implements SessionRunner {
        *  live on the request, e.g. repo, need no out-of-band capture). Return null for none. */
       toEvent?: (outcome: TOutcome, elapsedMs: number, req: TReq) => RunnerEvent | null;
     },
-  ): AsyncGenerator<RunnerEvent, 'serviced' | 'skipped' | 'fatal', GateResume | BuildOutcome | ExecOutcome | undefined> {
+  ): AsyncGenerator<RunnerEvent, 'serviced' | 'skipped' | 'fatal', GateResume | BuildOutcome | ExecOutcome | PostReplyOutcome | undefined> {
     // Verdict contract: 'serviced' = the service ran and a result was written, so the caller
     // resets the turn deadline (real gateway-side work happened). 'skipped' = the line was
     // malformed or missing its id, so no work ran and the caller must NOT reset the deadline
@@ -521,9 +522,23 @@ export class DockerRunner implements SessionRunner {
               ...(parsed.correlationId !== undefined ? { correlationId: parsed.correlationId } : {}),
             } as RunnerEvent;
             idleDeadline = self.now() + turnTimeoutMs;
-          } else if (parsed.type === 'text' && parsed.id === id) {
-            yield { type: 'text', text: parsed.text } as RunnerEvent;
-            break;
+          } else if (parsed.type === 'request_post_reply' && parsed.id === id) {
+            if (typeof parsed.text !== 'string') {
+              const fallback: GatewayToRunnerMessage = { type: 'post_reply_result', id, ok: false };
+              if (self.child.stdin?.writable) self.child.stdin.write(JSON.stringify(fallback) + '\n');
+              break; // reply is terminal for the turn (Phase 2a)
+            }
+            const resume = yield { type: 'post_reply', text: parsed.text } as RunnerEvent;
+            const outcome = resume as PostReplyOutcome | undefined;
+            const result: GatewayToRunnerMessage = {
+              type: 'post_reply_result', id,
+              ok: outcome?.ok ?? false,
+              ...(outcome?.retry !== undefined ? { retry: outcome.retry } : {}),
+              ...(outcome?.reason !== undefined ? { reason: outcome.reason } : {}),
+            };
+            if (self.child.stdin?.writable) self.child.stdin.write(JSON.stringify(result) + '\n');
+            break; // Phase 2a: post_reply is the terminal event of the turn (replaces `text`).
+            // NOTE for 2b: this `break` becomes conditional (do NOT break when result.retry).
           } else if (parsed.type === 'request_approval') {
             // The container raised the build-spec human gate from inside the turn. This carries its
             // own approval id, distinct from the user-message turn id, and does not park the turn:

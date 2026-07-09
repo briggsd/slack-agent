@@ -5,7 +5,7 @@ import type { RunnerEvent } from '../../runner/types.js';
  * Shared helper for all agentic nodes (research, plan, implement).
  *
  * Sends `prompt` to `deps.inner`, re-yields inner `status` events, passes
- * each inner `text` event to `onText`, and throws on an inner `error` event
+ * each inner `post_reply` event to `onText`, and throws on an inner `error` event
  * (message prefixed with "Inner agent error: …"). Non-forwarded event types
  * (e.g. `file`) are silently ignored — file events from the inner runner are
  * not surfaced at this layer.
@@ -20,7 +20,7 @@ export async function* runAgenticTurn(
   for await (const ev of deps.inner.send(prompt)) {
     if (ev.type === 'status') {
       yield { type: 'status', text: ev.text };
-    } else if (ev.type === 'text') {
+    } else if (ev.type === 'post_reply') {
       onText(ev.text);
     } else if (ev.type === 'error') {
       innerError = ev.message;

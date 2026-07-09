@@ -10,6 +10,7 @@ import type {
   BuildOutcome,
   ExecOutcome,
   ExecInput,
+  PostReplyOutcome,
 } from '../runner/types.js';
 import type { SlackClientLike, Placeholder } from '../slack/responder.js';
 import { postPlaceholder, updatePlaceholder, boundSlackText, SLACK_INLINE_LIMIT, PREVIEW_LEN } from '../slack/responder.js';
@@ -826,7 +827,7 @@ export class SessionManager {
       }
     };
     try {
-      let resume: GateResume | BuildOutcome | ExecOutcome | undefined;
+      let resume: GateResume | BuildOutcome | ExecOutcome | PostReplyOutcome | undefined;
       while (true) {
         const result = await iterator.next(resume);
         resume = undefined;
@@ -854,7 +855,7 @@ export class SessionManager {
             );
             await tryUpdate(`:x: Failed to upload file ${event.name}: ${uploadMsg}`);
           }
-        } else if (event.type === 'text') {
+        } else if (event.type === 'post_reply') {
           const finalText =
             session.pendingApproval?.kind === 'build_spec'
               ? formatBuildSpecApprovalPrompt(session.pendingApproval.prompt, event.text)
@@ -863,6 +864,7 @@ export class SessionManager {
           if (!deliveryOutcome.ok) {
             console.error(`[session] reply delivery gave up ${session.key}: ${deliveryOutcome.code}`);
           }
+          resume = { ok: deliveryOutcome.ok };   // PostReplyOutcome fed back to the runner (Phase 2a: no retry)
         } else if (event.type === 'approval_requested') {
           session.pendingApproval = {
             kind: 'build_spec',
