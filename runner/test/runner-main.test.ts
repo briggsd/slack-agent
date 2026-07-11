@@ -1326,3 +1326,195 @@ describe('runner catch — emits api_error errorClass for thrown API-shaped erro
     expect(logOutput).not.toContain('An API error occurred');
   });
 });
+
+// ── Re-query loop (Phase 2b) tests ───────────────────────────────────────────
+
+/**
+ * A variant of `runWithInput` that uses a scripted sequence of `post_reply_result`
+ * responses. On each `request_post_reply` the next response from `postReplyResults`
+ * is fed back; if the list is exhausted it falls back to `{ok:true}` (terminal).
+ *
+ * Returns collected stdout events AND the turn id seen in each `request_post_reply`
+ * plus the prompts that went to `sdkQuery` (via `sdk.calls`).
+ */
+async function runWithScriptedPostReply(
+  msg: { id: string; text: string },
+  sdk: FakeAgentSdk,
+  postReplyResults: Array<{ ok: boolean; retry?: boolean; reason?: string }>,
+): Promise<CollectedOutput> {
+  const input = new PassThrough();
+  const outputs: CollectedOutput = [];
+  let postReplyIndex = 0;
+
+  vi.spyOn(process.stdout, 'write').mockImplementation(
+    (chunk: unknown): boolean => {
+      const str = typeof chunk === 'string' ? chunk : String(chunk);
+      for (const line of str.split('\n')) {
+        const trimmed = line.trim();
+        if (trimmed !== '') {
+          try {
+            const parsed = JSON.parse(trimmed) as CollectedOutput[0];
+            outputs.push(parsed);
+            if (parsed.type === 'request_post_reply' && typeof parsed.id === 'string') {
+              const response = postReplyResults[postReplyIndex++] ?? { ok: true };
+              const ack = JSON.stringify({ type: 'post_reply_result', id: parsed.id, ...response });
+              input.push(ack + '\n');
+              // Push EOF only after a terminal response (ok:true or retry:false)
+              if (response.retry !== true) {
+                input.push(null);
+              }
+            }
+          } catch {
+            // ignore non-JSON
+          }
+        }
+      }
+      return true;
+    },
+  );
+
+  try {
+    const loopPromise = runLoop({
+      readFile: new InMemoryFs().readFile,
+      writeFile: new InMemoryFs().writeFile,
+      mkdir: new InMemoryFs().mkdir,
+      sdkQuery: sdk.getQueryFn(),
+      listFiles: new InMemoryFs().listFiles,
+      readBinaryFile: new InMemoryFs().readBinaryFile,
+      input,
+    });
+
+    input.push(JSON.stringify({ type: 'user_message', id: msg.id, text: msg.text }) + '\n');
+    await loopPromise;
+  } finally {
+    vi.restoreAllMocks();
+  }
+
+  return outputs;
+}
+
+describe('runner main — re-query loop (Phase 2b)', () => {
+  it('appends reply-conciseness guidance to the SDK system prompt', async () => {
+    const sdk = new FakeAgentSdk([
+      [makeSdkInit('sess-1'), makeSdkResult('done', 'sess-1')],
+    ]);
+    await runWithInput(
+      [JSON.stringify({ type: 'user_message', id: 'msg-1', text: 'hello' })],
+      sdk,
+    );
+
+    const append = (sdk.calls[0]?.systemPrompt as { append?: string } | undefined)?.append;
+    expect(typeof append).toBe('string');
+    // The reply conciseness nudge must appear.
+    expect(append).toContain('lead with the answer');
+    expect(append).toContain('concise');
+  });
+
+  it('retry:true triggers a second sdkQuery with the gateway reason as prompt', async () => {
+    // First SDK call → long reply. Gateway returns retry:true with feedback.
+    // Second SDK call → short reply. Gateway returns ok:true.
+    const sdk = new FakeAgentSdk([
+      [makeSdkInit('sess-1'), makeSdkResult('very long reply', 'sess-1')],
+      [makeSdkResult('short reply', 'sess-1')],
+    ]);
+
+    const outputs = await runWithScriptedPostReply(
+      { id: 'msg-1', text: 'hello' },
+      sdk,
+      [
+        { ok: false, retry: true, reason: 'Your reply was 50000 bytes — please shorten it.' },
+        { ok: true },
+      ],
+    );
+
+    // Two SDK calls total: initial query + re-query.
+    expect(sdk.calls).toHaveLength(2);
+    // First call uses the original user message.
+    expect(sdk.calls[0]?.prompt).toBe('hello');
+    // Second call uses the gateway's reason as the prompt.
+    expect(sdk.calls[1]?.prompt).toBe('Your reply was 50000 bytes — please shorten it.');
+
+    // Both request_post_reply events appear in output.
+    const postReplies = outputs.filter((e) => e.type === 'request_post_reply');
+    expect(postReplies).toHaveLength(2);
+    // First sends the long reply, second sends the short one.
+    expect(postReplies[0]?.text).toBe('very long reply');
+    expect(postReplies[1]?.text).toBe('short reply');
+  });
+
+  it('re-query emits usage for both the initial query and the re-query', async () => {
+    const sdk = new FakeAgentSdk([
+      [makeSdkInit('sess-1'), makeSdkResult('long', 'sess-1')],
+      [makeSdkResult('short', 'sess-1')],
+    ]);
+
+    const outputs = await runWithScriptedPostReply(
+      { id: 'msg-1', text: 'hi' },
+      sdk,
+      [
+        { ok: false, retry: true, reason: 'shorten' },
+        { ok: true },
+      ],
+    );
+
+    // Two usage events: one for the initial query (emitted after runQuery), one for re-query.
+    const usageEvents = outputs.filter((e) => e.type === 'usage');
+    expect(usageEvents.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('hang-avoidance: re-query error re-sends the same text and the next request_post_reply terminates', async () => {
+    // Initial query → result text. Gateway returns retry:true.
+    // Re-query → SDK error (no resultText). Runner re-sends the SAME original text.
+    // Gateway now returns ok:true (terminal). No hang — the turn completes.
+    const sdk = new FakeAgentSdk([
+      [makeSdkInit('sess-1'), makeSdkResult('original reply', 'sess-1')],
+      // Re-query produces an SDK error.
+      [makeSdkResultError(['model overloaded'])],
+    ]);
+
+    const outputs = await runWithScriptedPostReply(
+      { id: 'msg-1', text: 'hello' },
+      sdk,
+      [
+        { ok: false, retry: true, reason: 'reply too long' },
+        { ok: true }, // terminal on the re-sent original text
+      ],
+    );
+
+    // Two request_post_reply events — no hang.
+    const postReplies = outputs.filter((e) => e.type === 'request_post_reply');
+    expect(postReplies).toHaveLength(2);
+    // Both send the original text (re-query error → re-send same text).
+    expect(postReplies[0]?.text).toBe('original reply');
+    expect(postReplies[1]?.text).toBe('original reply');
+  });
+
+  it('two retries then ok — re-query uses reason from each retry', async () => {
+    const sdk = new FakeAgentSdk([
+      [makeSdkInit('sess-1'), makeSdkResult('reply A', 'sess-1')],
+      [makeSdkResult('reply B', 'sess-1')],
+      [makeSdkResult('reply C', 'sess-1')],
+    ]);
+
+    const outputs = await runWithScriptedPostReply(
+      { id: 'msg-1', text: 'hi' },
+      sdk,
+      [
+        { ok: false, retry: true, reason: 'reason-1' },
+        { ok: false, retry: true, reason: 'reason-2' },
+        { ok: true },
+      ],
+    );
+
+    expect(sdk.calls).toHaveLength(3);
+    expect(sdk.calls[0]?.prompt).toBe('hi');
+    expect(sdk.calls[1]?.prompt).toBe('reason-1');
+    expect(sdk.calls[2]?.prompt).toBe('reason-2');
+
+    const postReplies = outputs.filter((e) => e.type === 'request_post_reply');
+    expect(postReplies).toHaveLength(3);
+    expect(postReplies[0]?.text).toBe('reply A');
+    expect(postReplies[1]?.text).toBe('reply B');
+    expect(postReplies[2]?.text).toBe('reply C');
+  });
+});

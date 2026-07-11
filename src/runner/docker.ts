@@ -537,8 +537,12 @@ export class DockerRunner implements SessionRunner {
               ...(outcome?.reason !== undefined ? { reason: outcome.reason } : {}),
             };
             if (self.child.stdin?.writable) self.child.stdin.write(JSON.stringify(result) + '\n');
-            break; // Phase 2a: post_reply is the terminal event of the turn (replaces `text`).
-            // NOTE for 2b: this `break` becomes conditional (do NOT break when result.retry).
+            if (result.retry === true) {
+              idleDeadline = self.now() + turnTimeoutMs; // re-query is fresh gateway-invited work
+              // do NOT break — keep reading the re-query's events and the next request_post_reply
+            } else {
+              break; // delivered or terminal — the turn ends
+            }
           } else if (parsed.type === 'request_approval') {
             // The container raised the build-spec human gate from inside the turn. This carries its
             // own approval id, distinct from the user-message turn id, and does not park the turn:

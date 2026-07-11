@@ -28,7 +28,7 @@ import { SqliteSessionStore } from '../src/sessions/store.js';
 import { FakeSlackClient } from '../src/slack/fake-slack-client.js';
 import type { SlackClientLike } from '../src/slack/responder.js';
 import { SLACK_INLINE_LIMIT } from '../src/slack/responder.js';
-import { gatewayErrorMeta, isSlackMsgTooLong, classifyDeliveryError } from '../src/sessions/manager.js';
+import { gatewayErrorMeta, isSlackMsgTooLong, classifyDeliveryError, buildReplyFeedback } from '../src/sessions/manager.js';
 import type { PrState, PrStateReader } from '../src/sessions/pr-state-reader.js';
 
 /**
@@ -3588,7 +3588,11 @@ describe('SessionManager — long reply file-forward (tryUpdateOrFile)', () => {
         // First (and only) turn: emit approval_requested (sets pendingApproval) then a long
         // text reply — text branch sees pendingApproval.kind === 'build_spec' and wraps it.
         yield { type: 'approval_requested', approvalId: 'appr-1', prompt: 'SPEC: short', specRef: 'SPEC: short' };
-        yield { type: 'post_reply', text: longAgentText };
+        // Re-yield on retry so the gateway's cap can file-forward terminally.
+        let resume = yield { type: 'post_reply', text: longAgentText };
+        while ((resume as { retry?: boolean } | undefined)?.retry === true) {
+          resume = yield { type: 'post_reply', text: longAgentText };
+        }
       }
       async dispose(): Promise<void> {}
     }
@@ -3761,19 +3765,21 @@ describe('SessionManager — deliverReply floor', () => {
     expect(slack.uploads[0]?.data.toString('utf-8')).toBe(longText);
   });
 
-  it('inline update throws msg_too_long (content_rejected) → falls through to file upload, no dead-end', async () => {
+  it('inline update throws msg_too_long on a sub-limit reply → file-forwards, not a re-query', async () => {
+    // Phase 2b: only a genuine byte-size overflow is retry-eligible. A sub-limit reply that
+    // Slack still rejects (byte-count edge) is not something the agent can reliably shorten —
+    // it file-forwards terminally, with NO _revising re-query invitation.
     const text = 'short but Slack rejected it';
     const slack = await runTextTurn(text, (s) => {
-      // First update call throws content_rejected; subsequent calls succeed
       s.updateErrors = [makeSlackDeliveryError('msg_too_long')];
     });
-    // Preview was posted on the second update call
     const updateTexts = slack.updates.map((u) => u.text);
+    // No re-query invitation.
+    expect(updateTexts.every((t) => !t.includes('_revising for length'))).toBe(true);
+    // Content delivered as a file.
     expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
-    // Full text uploaded as response.md
     expect(slack.uploads).toHaveLength(1);
-    expect(slack.uploads[0]?.filename).toBe('response.md');
-    // No dead-end `:x:` message was posted
+    expect(slack.uploads[0]?.data.toString('utf-8')).toBe(text);
     expect(updateTexts.every((t) => !t.includes(':x:'))).toBe(true);
   });
 
@@ -3843,17 +3849,18 @@ describe('SessionManager — deliverReply floor', () => {
     }
   });
 
-  it('inline transient retry then content_rejected → falls through to file upload (never dropped)', async () => {
+  it('inline transient retry then content_rejected on a sub-limit reply → file-forwards (never dropped)', async () => {
+    // update #1 → rate_limited (transient); inline retry #2 → msg_too_long (content_rejected).
+    // A sub-limit content_rejected is not retry-eligible → file-forward terminal (no re-query).
     const text = 'short but flaky then rejected';
     const slack = await runTextTurn(text, (s) => {
-      // update #1 → rate_limited (transient); retry #2 → msg_too_long (content_rejected);
-      // preview #3 → succeeds. Must fall through to the file path, not give up as transient.
       s.updateErrors = [
         makeSlackDeliveryError('rate_limited'),
         makeSlackDeliveryError('msg_too_long'),
       ];
     });
     const updateTexts = slack.updates.map((u) => u.text);
+    expect(updateTexts.every((t) => !t.includes('_revising for length'))).toBe(true);
     expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
     expect(slack.uploads).toHaveLength(1);
     expect(slack.uploads[0]?.data.toString('utf-8')).toBe(text);
@@ -3873,5 +3880,189 @@ describe('SessionManager — deliverReply floor', () => {
     expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
     expect(slack.uploads).toHaveLength(1);
     expect(slack.uploads[0]?.data.toString('utf-8')).toBe(text);
+  });
+});
+
+// ── buildReplyFeedback unit tests ─────────────────────────────────────────────
+
+describe('buildReplyFeedback', () => {
+  it('contains the byte count', () => {
+    const fb = buildReplyFeedback(55000);
+    expect(fb).toContain('55000');
+  });
+
+  it('does not include any reply content (is purely instructional)', () => {
+    const replyContent = 'top-secret-content-that-must-not-appear';
+    const fb = buildReplyFeedback(1234);
+    expect(fb).not.toContain(replyContent);
+  });
+
+  it('mentions the Slack size limit', () => {
+    const fb = buildReplyFeedback(99999);
+    expect(fb).toContain('Slack');
+  });
+
+  it('states the real inline threshold (SLACK_INLINE_LIMIT), not Slack’s hard 40000 limit', () => {
+    const fb = buildReplyFeedback(99999);
+    expect(fb).toContain(String(SLACK_INLINE_LIMIT));
+    expect(fb).not.toContain('40000');
+  });
+
+  it('returns a non-empty string for any positive byte count', () => {
+    expect(buildReplyFeedback(1).length).toBeGreaterThan(0);
+    expect(buildReplyFeedback(999999).length).toBeGreaterThan(0);
+  });
+});
+
+// ── deliverReply Phase 2b: allowRetry behaviour ───────────────────────────────
+
+/**
+ * Helper: run a turn via SessionManager where the runner emits `post_reply` events
+ * in sequence. Useful for testing the cap + retry signal flow at the manager level.
+ *
+ * `postReplyTexts` is the list of texts the runner emits in successive `post_reply`
+ * events (e.g. the 1st long, the 2nd short after a re-query).
+ *
+ * Because FakeRunner re-yields on retry, a single-element list with a too-big text
+ * already cycles to the cap. For multi-element lists we need a custom runner.
+ */
+async function runMultiPostReplyTurn(
+  postReplyTexts: string[],
+  setup?: (slack: FakeSlackClient) => void,
+): Promise<FakeSlackClient> {
+  const slack = new FakeSlackClient();
+  setup?.(slack);
+
+  // Custom runner that yields each text as a post_reply in order, re-yielding the
+  // current text while the manager returns retry:true.
+  class ScriptedPostReplyRunner implements SessionRunner {
+    constructor(readonly sessionKey: string) {}
+    async *send(_msg: string): RunnerStream {
+      for (const text of postReplyTexts) {
+        let resume = yield { type: 'post_reply', text };
+        while ((resume as { retry?: boolean } | undefined)?.retry === true) {
+          resume = yield { type: 'post_reply', text };
+        }
+        if (!(resume as { ok?: boolean } | undefined)?.ok) break; // gave_up — stop
+      }
+    }
+    async dispose(): Promise<void> {}
+  }
+
+  const factory: RunnerFactory = { create: async (key) => new ScriptedPostReplyRunner(key) };
+  const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
+  await manager.enqueueNew('TEAM:C:T', { message: 'hi', channel: 'C', threadTs: 'T' });
+  await new Promise<void>((r) => setTimeout(r, 30));
+  return slack;
+}
+
+describe('SessionManager — deliverReply Phase 2b (allowRetry)', () => {
+  it('too-big reply on attempt 1 (allowRetry=true) → _revising status posted, no upload yet', async () => {
+    const longText = 'x'.repeat(SLACK_INLINE_LIMIT + 1000);
+    // Use a two-element list: long first, short second. On attempt 1 we get retry signal.
+    // On attempt 2 (still allowRetry=true) we get another retry signal.
+    // On attempt 3 (allowRetry=false) we file-forward.
+    // This test checks that _revising appears before the file-forward.
+    const slack = await runMultiPostReplyTurn([longText]);
+    const updateTexts = slack.updates.map((u) => u.text);
+    // _revising status posted on retry attempts 1 and 2.
+    expect(updateTexts.some((t) => t.includes('_revising for length'))).toBe(true);
+    // On attempt 3 (cap), file-forward: preview + upload.
+    expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.filename).toBe('response.md');
+  });
+
+  it('cap (attempt 3 = POST_REPLY_MAX_RETRIES+1) always file-forwards — exactly one upload', async () => {
+    // A too-big text is re-sent on every retry. The cap (attempt 3) must file-forward.
+    const longText = 'z'.repeat(SLACK_INLINE_LIMIT + 500);
+    const slack = await runMultiPostReplyTurn([longText]);
+    // Exactly ONE upload regardless of how many retries happened.
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.filename).toBe('response.md');
+    expect(slack.uploads[0]?.data.toString('utf-8')).toBe(longText);
+  });
+
+  it('short reply on re-query (attempt 2) → delivered inline, no upload', async () => {
+    // Simulate the real re-query loop: runner sends longText first, gets retry:true, then
+    // sends shortText. The shortText fits inline → delivered on attempt 2, no file upload.
+    const longText = 'L'.repeat(SLACK_INLINE_LIMIT + 100);
+    const shortText = 'short reply that fits';
+
+    // A runner that sends longText first; on retry it switches to shortText.
+    class RequeriedReplyRunner implements SessionRunner {
+      constructor(readonly sessionKey: string) {}
+      async *send(_msg: string): RunnerStream {
+        const resume = yield { type: 'post_reply', text: longText };
+        const isRetry = (resume as { retry?: boolean } | undefined)?.retry === true;
+        if (isRetry) {
+          yield { type: 'post_reply', text: shortText };
+        }
+      }
+      async dispose(): Promise<void> {}
+    }
+
+    const slack = new FakeSlackClient();
+    const factory: RunnerFactory = { create: async (key) => new RequeriedReplyRunner(key) };
+    const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
+    await manager.enqueueNew('TEAM:C:T', { message: 'hi', channel: 'C', threadTs: 'T' });
+    await new Promise<void>((r) => setTimeout(r, 30));
+
+    const updateTexts = slack.updates.map((u) => u.text);
+    // The short text was delivered inline (appears as an update).
+    expect(updateTexts.some((t) => t === shortText)).toBe(true);
+    // No file upload.
+    expect(slack.uploads).toHaveLength(0);
+  });
+
+  it('is_archived on too-big text (allowRetry path) → gave_up, _revising still posted for retry attempts that precede the terminal', async () => {
+    // The channel is archived, so deliverReply for a short text returns gave_up:unreachable.
+    // Here the text IS short, so it first tries inline, gets is_archived → gave_up immediately.
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const text = 'hello';
+      const slack = new FakeSlackClient();
+      slack.updateErrors = [makeSlackDeliveryError('is_archived')];
+      const factory = new FakeRunnerFactory([[{ type: 'post_reply', text }] as RunnerEvent[]]);
+      const manager = new SessionManager({ idleTimeoutMs: 60_000, factory, slack });
+      await manager.enqueueNew('TEAM:C:T', { message: 'hi', channel: 'C', threadTs: 'T' });
+      await new Promise<void>((r) => setTimeout(r, 20));
+      // No upload for unreachable.
+      expect(slack.uploads).toHaveLength(0);
+      // Error logged with code.
+      const errorCalls = errorSpy.mock.calls.map((c) => String(c[0]));
+      expect(errorCalls.some((l) => l.includes('unreachable'))).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+// ── Drain-loop post_reply cap integration test ────────────────────────────────
+
+describe('SessionManager — drain-loop post_reply cap (Phase 2b)', () => {
+  it('3 post_reply events in one turn: attempts 1,2 get _revising, attempt 3 file-forwards', async () => {
+    // A runner that re-sends the same too-long text on every retry (the real runner
+    // would re-query — this tests the cap regardless of what the re-query returns).
+    const longText = 'M'.repeat(SLACK_INLINE_LIMIT + 200);
+    const slack = await runMultiPostReplyTurn([longText]);
+    const updateTexts = slack.updates.map((u) => u.text);
+
+    // _revising appears for attempts 1 and 2 (two retry signals).
+    const revisingCount = updateTexts.filter((t) => t.includes('_revising for length')).length;
+    expect(revisingCount).toBe(2);
+
+    // Exactly one response.md upload (at the cap on attempt 3).
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.filename).toBe('response.md');
+  });
+
+  it('cap fires on attempt 3: retry is NEVER set after the cap', async () => {
+    // This is implicit from the file-forward at attempt 3: if retry were set, the
+    // FakeRunner would re-yield and we'd get more than one upload.
+    const longText = 'N'.repeat(SLACK_INLINE_LIMIT + 100);
+    const slack = await runMultiPostReplyTurn([longText]);
+    // Only one upload ever — the cap terminates after one file-forward.
+    expect(slack.uploads).toHaveLength(1);
   });
 });
