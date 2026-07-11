@@ -299,6 +299,16 @@ const SUBAGENT_SYSTEM_PROMPT_ADDITION =
   'which keeps turns fast. Use Grep/Glob/Read directly for targeted, surgical ' +
   'lookups where a subagent would only add overhead.';
 
+const REPLY_SYSTEM_PROMPT_ADDITION =
+  'When you reply in Slack, lead with the answer and keep it concise — Slack is a chat surface. ' +
+  'If a full answer would be very long, give a short summary and offer detail or attach it as a file ' +
+  'rather than pasting it all inline.';
+
+/** Fallback shorten prompt used only if the gateway somehow omits a reason on retry:true. */
+const DEFAULT_SHORTEN_PROMPT =
+  'Your last reply was too long to post inline in Slack. Please rewrite it to be shorter — ' +
+  'lead with the answer and summarise the rest.';
+
 // ── Spec-file helper ─────────────────────────────────────────────────────────
 
 /**
@@ -937,6 +947,219 @@ export async function runLoop(opts: {
   }
 }
 
+/** Result returned by {@link runQuery} — all output has already been emitted. */
+type QueryResult = {
+  resultText: string | null;
+  turnError: string | null;
+  turnErrorClass: RunnerErrorClass | null;
+  /** Updated session id (may be unchanged from the input). */
+  sessionId: string | null;
+  /** Usage message to emit (the caller decides when). */
+  usageMsg: RunnerToGatewayMessage | null;
+};
+
+/**
+ * Build and consume one SDK query, emitting status/heartbeat/file events but NOT emitting
+ * the usage message (the caller emits it so it appears at the right point in the event
+ * stream). Returns the text result (or null+error) and the (possibly updated) session id.
+ *
+ * The heartbeat throttle state is local to each call, so each re-query resets it.
+ *
+ * @param prompt   The user prompt (or gateway feedback for a re-query).
+ * @param sessionId  Current SDK session id (may be null on first turn).
+ * @param id        Turn id for protocol message correlation.
+ * @param deps      Injected seams (sdkQuery, writeFile, …).
+ * @param turnStartMs  Turn start epoch (used for file mtime filtering).
+ * @param now       Clock seam.
+ */
+async function runQuery(
+  prompt: string,
+  sessionId: string | null,
+  id: string,
+  deps: {
+    sdkQuery: SdkQueryFn;
+    writeFile: WriteFileFn;
+    mkdir: MkdirFn;
+    submitSpec: (specRef: string) => Promise<ApprovalResult>;
+    cloneRepo: (repo: string) => Promise<CloneOutcome>;
+    requestBuild: (repo: string) => Promise<BuildOutcome>;
+    requestExec: (input: ExecInput) => Promise<ExecOutcome>;
+    publish: (input: PublishInput) => Promise<PublishOutcome>;
+    editPr: (input: PrEditInput) => Promise<PrEditOutcome>;
+    commentPr: (input: PrCommentInput) => Promise<PrCommentOutcome>;
+    runChecks: (input: ChecksInput) => Promise<ChecksOutcome>;
+    readIssue: (input: ReadIssueInput) => Promise<ReadIssueOutcome>;
+    reportVerification: (turnId: string, input: VerificationInput) => Promise<void>;
+    provisionRuntime: (input: ProvisionInput) => Promise<ProvisionOutcome>;
+  },
+  turnStartMs: number,
+  now: () => number,
+): Promise<QueryResult> {
+  let currentSessionId = sessionId;
+  // Heartbeat throttle state is local to each runQuery invocation.
+  let lastHeartbeatMs = 0;
+
+  const stream = deps.sdkQuery({
+    prompt,
+    submitSpec: deps.submitSpec,
+    cloneRepo: deps.cloneRepo,
+    requestBuild: deps.requestBuild,
+    requestExec: deps.requestExec,
+    publish: deps.publish,
+    editPr: deps.editPr,
+    commentPr: deps.commentPr,
+    runChecks: deps.runChecks,
+    readIssue: deps.readIssue,
+    reportVerification: (input) => deps.reportVerification(id, input),
+    provisionRuntime: deps.provisionRuntime,
+    options: {
+      ...(currentSessionId !== null ? { resume: currentSessionId } : {}),
+      cwd: WORKSPACE_DIR,
+      permissionMode: 'bypassPermissions',
+      allowDangerouslySkipPermissions: true,
+      disallowedTools: DISALLOWED_TOOLS,
+      // includePartialMessages: enables SDKPartialAssistantMessage (type: 'stream_event')
+      // events, which the runner throttles into content-free heartbeat protocol messages
+      // so the gateway can reset its inactivity timer during long model thinking.
+      // Verified against runner/node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts:1594.
+      includePartialMessages: true,
+      // Verified against runner/node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts
+      // Options.systemPrompt supports { type: 'preset', preset: 'claude_code', append?: string }
+      systemPrompt: {
+        type: 'preset',
+        preset: 'claude_code',
+        append: `${WORKSPACE_SYSTEM_PROMPT_ADDITION}\n\n${COMMIT_SYSTEM_PROMPT_ADDITION}\n\n${CLONE_SYSTEM_PROMPT_ADDITION}\n\n${PUBLISH_SYSTEM_PROMPT_ADDITION}\n\n${EXEC_SYSTEM_PROMPT_ADDITION}\n\n${RUNTIME_SYSTEM_PROMPT_ADDITION}\n\n${SUBAGENT_SYSTEM_PROMPT_ADDITION}\n\n${REPLY_SYSTEM_PROMPT_ADDITION}`,
+      },
+    },
+  });
+
+  let resultText: string | null = null;
+  let turnError: string | null = null;
+  let turnErrorClass: RunnerErrorClass | null = null;
+  let usageMsg: RunnerToGatewayMessage | null = null;
+
+  for await (const event of stream) {
+    // Capture session ID from system init
+    if (
+      event.type === 'system' &&
+      (event as { subtype?: string }).subtype === 'init'
+    ) {
+      const newSessionId = event.session_id;
+      if (currentSessionId !== newSessionId) {
+        currentSessionId = newSessionId;
+        try {
+          await deps.mkdir('/workspace/.slackbot');
+          await deps.writeFile(SESSION_ID_PATH, currentSessionId);
+          log(`session id persisted`);
+        } catch (e) {
+          log(`warning: could not persist session id: ${String(e)}`);
+        }
+      }
+      continue;
+    }
+
+    // Tool progress → status event
+    if (event.type === 'tool_progress') {
+      const statusMsg: RunnerToGatewayMessage = {
+        type: 'status',
+        id,
+        text: `using tool: ${event.tool_name}`,
+      };
+      emit(statusMsg);
+      continue;
+    }
+
+    // Tool use summary → status event
+    if (event.type === 'tool_use_summary') {
+      const statusMsg: RunnerToGatewayMessage = {
+        type: 'status',
+        id,
+        text: event.summary,
+      };
+      emit(statusMsg);
+      continue;
+    }
+
+    // SDK partial-stream event (SDKPartialAssistantMessage, type: 'stream_event') — fired
+    // token-by-token during model generation. Throttle to a content-free heartbeat protocol
+    // message so the gateway can reset its inactivity timer without being flooded.
+    // The partial content is NEVER forwarded — liveness only. Final text ships via 'result'.
+    // Verified against sdk.d.ts:3733: SDKPartialAssistantMessage = { type: 'stream_event'; ... }.
+    if (event.type === 'stream_event') {
+      if (now() - lastHeartbeatMs >= HEARTBEAT_THROTTLE_MS) {
+        lastHeartbeatMs = now();
+        emit({ type: 'heartbeat', id });
+      }
+      continue;
+    }
+
+    // Result (success or error). Read cost/usage defensively: the SDK types mark
+    // total_cost_usd/usage as non-optional, but a shape drift that left usage absent
+    // would throw here and turn an otherwise-successful result into an error. Default
+    // to 0 — a turn that ran still happened, it just reports no cost.
+    if (event.type === 'result') {
+      const usage = event.usage;
+      usageMsg = {
+        type: 'usage',
+        id,
+        costMicroUsd: Math.round((event.total_cost_usd ?? 0) * 1e6),
+        inputTokens: usage?.input_tokens ?? 0,
+        outputTokens: usage?.output_tokens ?? 0,
+        cacheReadTokens: usage?.cache_read_input_tokens ?? 0,
+        cacheCreationTokens: usage?.cache_creation_input_tokens ?? 0,
+      };
+      if (event.subtype === 'success') {
+        resultText = event.result;
+        // Update session_id from result in case it changed
+        if (event.session_id && event.session_id !== currentSessionId) {
+          currentSessionId = event.session_id;
+          try {
+            await deps.mkdir('/workspace/.slackbot');
+            await deps.writeFile(SESSION_ID_PATH, currentSessionId);
+          } catch {
+            // best effort
+          }
+        }
+      } else {
+        const errors = event.errors;
+        turnError =
+          (errors !== undefined && errors.length > 0
+            ? errors.join('; ')
+            : undefined) ?? `SDK error: ${event.subtype}`;
+        turnErrorClass = classifyResultError(event.subtype);
+      }
+      break;
+    }
+
+    // Assistant message content (for status notes mid-turn)
+    if (event.type === 'assistant') {
+      const content = event.message.content;
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (
+            typeof block === 'object' &&
+            block !== null &&
+            'type' in block &&
+            block.type === 'tool_use' &&
+            'name' in block &&
+            typeof block.name === 'string'
+          ) {
+            const statusMsg: RunnerToGatewayMessage = {
+              type: 'status',
+              id,
+              text: `using tool: ${block.name}`,
+            };
+            emit(statusMsg);
+          }
+        }
+      }
+      continue;
+    }
+  }
+
+  return { resultText, turnError, turnErrorClass, sessionId: currentSessionId, usageMsg };
+}
+
 /**
  * Run one user_message turn to completion, emitting status/usage/file/text/error. Returns the
  * (possibly updated) SDK session id so the caller threads it into the next turn.
@@ -975,182 +1198,36 @@ async function processTurn(
   try {
     // Record turn start for file mtime filtering (also used as lastHeartbeatMs base).
     const turnStartMs = now();
-    // Throttle heartbeats: at most one per HEARTBEAT_THROTTLE_MS.
-    // Initialised to 0 so the first stream_event in each turn always emits.
-    let lastHeartbeatMs = 0;
 
-    const stream = deps.sdkQuery({
-      prompt: text,
-      submitSpec: deps.submitSpec,
-      cloneRepo: deps.cloneRepo,
-      requestBuild: deps.requestBuild,
-      requestExec: deps.requestExec,
-      publish: deps.publish,
-      editPr: deps.editPr,
-      commentPr: deps.commentPr,
-      runChecks: deps.runChecks,
-      readIssue: deps.readIssue,
-      reportVerification: (input) => deps.reportVerification(id, input),
-      provisionRuntime: deps.provisionRuntime,
-      options: {
-        ...(currentSessionId !== null ? { resume: currentSessionId } : {}),
-        cwd: WORKSPACE_DIR,
-        permissionMode: 'bypassPermissions',
-        allowDangerouslySkipPermissions: true,
-        disallowedTools: DISALLOWED_TOOLS,
-        // includePartialMessages: enables SDKPartialAssistantMessage (type: 'stream_event')
-        // events, which the runner throttles into content-free heartbeat protocol messages
-        // so the gateway can reset its inactivity timer during long model thinking.
-        // Verified against runner/node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts:1594.
-        includePartialMessages: true,
-        // Verified against runner/node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts
-        // Options.systemPrompt supports { type: 'preset', preset: 'claude_code', append?: string }
-        systemPrompt: {
-          type: 'preset',
-          preset: 'claude_code',
-          append: `${WORKSPACE_SYSTEM_PROMPT_ADDITION}\n\n${COMMIT_SYSTEM_PROMPT_ADDITION}\n\n${CLONE_SYSTEM_PROMPT_ADDITION}\n\n${PUBLISH_SYSTEM_PROMPT_ADDITION}\n\n${EXEC_SYSTEM_PROMPT_ADDITION}\n\n${RUNTIME_SYSTEM_PROMPT_ADDITION}\n\n${SUBAGENT_SYSTEM_PROMPT_ADDITION}`,
-        },
-      },
-    });
+    const qr = await runQuery(text, currentSessionId, id, deps, turnStartMs, now);
+    currentSessionId = qr.sessionId ?? currentSessionId;
 
-    let resultText: string | null = null;
-    let turnError: string | null = null;
-    let turnErrorClass: RunnerErrorClass | null = null;
-    let usageMsg: RunnerToGatewayMessage | null = null;
-
-    for await (const event of stream) {
-      // Capture session ID from system init
-      if (
-        event.type === 'system' &&
-        (event as { subtype?: string }).subtype === 'init'
-      ) {
-        const newSessionId = event.session_id;
-        if (currentSessionId !== newSessionId) {
-          currentSessionId = newSessionId;
-          try {
-            await deps.mkdir('/workspace/.slackbot');
-            await deps.writeFile(SESSION_ID_PATH, currentSessionId);
-            log(`session id persisted`);
-          } catch (e) {
-            log(`warning: could not persist session id: ${String(e)}`);
-          }
-        }
-        continue;
-      }
-
-      // Tool progress → status event
-      if (event.type === 'tool_progress') {
-        const statusMsg: RunnerToGatewayMessage = {
-          type: 'status',
-          id,
-          text: `using tool: ${event.tool_name}`,
-        };
-        emit(statusMsg);
-        continue;
-      }
-
-      // Tool use summary → status event
-      if (event.type === 'tool_use_summary') {
-        const statusMsg: RunnerToGatewayMessage = {
-          type: 'status',
-          id,
-          text: event.summary,
-        };
-        emit(statusMsg);
-        continue;
-      }
-
-      // SDK partial-stream event (SDKPartialAssistantMessage, type: 'stream_event') — fired
-      // token-by-token during model generation. Throttle to a content-free heartbeat protocol
-      // message so the gateway can reset its inactivity timer without being flooded.
-      // The partial content is NEVER forwarded — liveness only. Final text ships via 'result'.
-      // Verified against sdk.d.ts:3733: SDKPartialAssistantMessage = { type: 'stream_event'; ... }.
-      if (event.type === 'stream_event') {
-        if (now() - lastHeartbeatMs >= HEARTBEAT_THROTTLE_MS) {
-          lastHeartbeatMs = now();
-          emit({ type: 'heartbeat', id });
-        }
-        continue;
-      }
-
-      // Result (success or error). Read cost/usage defensively: the SDK types mark
-      // total_cost_usd/usage as non-optional, but a shape drift that left usage absent
-      // would throw here and turn an otherwise-successful result into an error. Default
-      // to 0 — a turn that ran still happened, it just reports no cost.
-      if (event.type === 'result') {
-        const usage = event.usage;
-        usageMsg = {
-          type: 'usage',
-          id,
-          costMicroUsd: Math.round((event.total_cost_usd ?? 0) * 1e6),
-          inputTokens: usage?.input_tokens ?? 0,
-          outputTokens: usage?.output_tokens ?? 0,
-          cacheReadTokens: usage?.cache_read_input_tokens ?? 0,
-          cacheCreationTokens: usage?.cache_creation_input_tokens ?? 0,
-        };
-        if (event.subtype === 'success') {
-          resultText = event.result;
-          // Update session_id from result in case it changed
-          if (event.session_id && event.session_id !== currentSessionId) {
-            currentSessionId = event.session_id;
-            try {
-              await deps.mkdir('/workspace/.slackbot');
-              await deps.writeFile(SESSION_ID_PATH, currentSessionId);
-            } catch {
-              // best effort
-            }
-          }
-        } else {
-          const errors = event.errors;
-          turnError =
-            (errors !== undefined && errors.length > 0
-              ? errors.join('; ')
-              : undefined) ?? `SDK error: ${event.subtype}`;
-          turnErrorClass = classifyResultError(event.subtype);
-        }
-        break;
-      }
-
-      // Assistant message content (for status notes mid-turn)
-      if (event.type === 'assistant') {
-        const content = event.message.content;
-        if (Array.isArray(content)) {
-          for (const block of content) {
-            if (
-              typeof block === 'object' &&
-              block !== null &&
-              'type' in block &&
-              block.type === 'tool_use' &&
-              'name' in block &&
-              typeof block.name === 'string'
-            ) {
-              const statusMsg: RunnerToGatewayMessage = {
-                type: 'status',
-                id,
-                text: `using tool: ${block.name}`,
-              };
-              emit(statusMsg);
-            }
-          }
-        }
-        continue;
-      }
+    if (qr.usageMsg !== null) {
+      emit(qr.usageMsg);
     }
 
-    if (usageMsg !== null) {
-      emit(usageMsg);
-    }
-
-    if (turnError !== null) {
-      emit({ type: 'error', id, message: turnError, ...(turnErrorClass !== null ? { errorClass: turnErrorClass } : {}) });
-    } else if (resultText !== null) {
-      // Scan workspace for files written during this turn (success only)
+    if (qr.turnError !== null) {
+      emit({ type: 'error', id, message: qr.turnError, ...(qr.turnErrorClass !== null ? { errorClass: qr.turnErrorClass } : {}) });
+    } else if (qr.resultText !== null) {
+      // Scan workspace for files written during this turn (success only).
+      // Re-queries are for reply-shortening only — they write no new files — so we scan once here.
       await emitNewFiles(id, turnStartMs, deps.listFiles, deps.readBinaryFile);
-      // Phase 2a: request the gateway to deliver this turn's reply and await acknowledgement.
-      // The gateway posts via deliverReply and feeds back a PostReplyOutcome; in Phase 2a
-      // the outcome is informational only (no re-query loop yet).
-      // `id` echoes the user_message turn id so the gateway can correlate the delivery.
-      await deps.postReply({ id, text: resultText });
+
+      // Phase 2b: re-query loop. The gateway can ask for a shorter reply via retry:true.
+      // HANG-AVOIDANCE: every branch that reaches a retry sends another request_post_reply,
+      // which the gateway's cap will eventually file-forward terminally.
+      let replyText = qr.resultText;
+      while (true) {
+        const outcome = await deps.postReply({ id, text: replyText });
+        if (outcome.ok || outcome.retry !== true) break; // delivered or terminal
+        // Gateway invited a shorter reply. Re-query with its feedback as the prompt.
+        const rq = await runQuery(outcome.reason ?? DEFAULT_SHORTEN_PROMPT, currentSessionId, id, deps, turnStartMs, now);
+        currentSessionId = rq.sessionId ?? currentSessionId;
+        if (rq.usageMsg !== null) emit(rq.usageMsg);
+        // HANG-AVOIDANCE: only adopt a good re-query result; on error re-send the SAME text so
+        // the gateway's cap can file-forward it terminally. Never break without posting a reply.
+        if (rq.turnError === null && rq.resultText !== null) replyText = rq.resultText;
+      }
     } else {
       emit({ type: 'error', id, message: 'no result received from SDK', errorClass: 'no_result' });
     }

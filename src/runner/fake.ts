@@ -1,4 +1,4 @@
-import type { RunnerEvent, RunnerStream, SessionRunner, RunnerFactory, RunnerSendOptions } from './types.js';
+import type { RunnerEvent, RunnerStream, SessionRunner, RunnerFactory, RunnerSendOptions, PostReplyOutcome } from './types.js';
 import type { Profile } from '../profiles/registry.js';
 
 export type ScriptedEvent = RunnerEvent;
@@ -51,8 +51,21 @@ export class FakeRunner implements SessionRunner {
           : Array.isArray(turn)
             ? turn
             : await turn();
+      let lastPostReply: RunnerEvent | undefined;
       for (const e of events) {
-        yield e;
+        if (e.type === 'post_reply') {
+          lastPostReply = e;
+        }
+        const resume = yield e;
+        // If the gateway asked for a retry (reply too long), re-send the same post_reply
+        // so that the gateway's cap can eventually file-forward it terminally. This mirrors
+        // what the real runner's re-query loop does when it re-sends text.
+        if (e.type === 'post_reply' && lastPostReply !== undefined) {
+          let currentResume = resume as PostReplyOutcome | undefined;
+          while (currentResume?.retry === true) {
+            currentResume = (yield lastPostReply) as PostReplyOutcome | undefined;
+          }
+        }
       }
     }
     return gen();
