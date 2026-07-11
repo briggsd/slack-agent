@@ -992,7 +992,6 @@ async function runQuery(
     reportVerification: (turnId: string, input: VerificationInput) => Promise<void>;
     provisionRuntime: (input: ProvisionInput) => Promise<ProvisionOutcome>;
   },
-  turnStartMs: number,
   now: () => number,
 ): Promise<QueryResult> {
   let currentSessionId = sessionId;
@@ -1199,7 +1198,7 @@ async function processTurn(
     // Record turn start for file mtime filtering (also used as lastHeartbeatMs base).
     const turnStartMs = now();
 
-    const qr = await runQuery(text, currentSessionId, id, deps, turnStartMs, now);
+    const qr = await runQuery(text, currentSessionId, id, deps, now);
     currentSessionId = qr.sessionId ?? currentSessionId;
 
     if (qr.usageMsg !== null) {
@@ -1221,7 +1220,7 @@ async function processTurn(
         const outcome = await deps.postReply({ id, text: replyText });
         if (outcome.ok || outcome.retry !== true) break; // delivered or terminal
         // Gateway invited a shorter reply. Re-query with its feedback as the prompt.
-        const rq = await runQuery(outcome.reason ?? DEFAULT_SHORTEN_PROMPT, currentSessionId, id, deps, turnStartMs, now);
+        const rq = await runQuery(outcome.reason ?? DEFAULT_SHORTEN_PROMPT, currentSessionId, id, deps, now);
         currentSessionId = rq.sessionId ?? currentSessionId;
         if (rq.usageMsg !== null) emit(rq.usageMsg);
         // HANG-AVOIDANCE: only adopt a good re-query result; on error re-send the SAME text so

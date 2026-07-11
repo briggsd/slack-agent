@@ -3765,23 +3765,21 @@ describe('SessionManager — deliverReply floor', () => {
     expect(slack.uploads[0]?.data.toString('utf-8')).toBe(longText);
   });
 
-  it('inline update throws msg_too_long (content_rejected) → gateway retries first; if retry succeeds inline no upload', async () => {
-    // Phase 2b: content_rejected on attempt 1 triggers allowRetry=true → retry signal.
-    // The runner re-sends the same text; on attempt 2 the error queue is exhausted so
-    // the inline update succeeds — no file upload. The _revising for length…_ status is posted.
+  it('inline update throws msg_too_long on a sub-limit reply → file-forwards, not a re-query', async () => {
+    // Phase 2b: only a genuine byte-size overflow is retry-eligible. A sub-limit reply that
+    // Slack still rejects (byte-count edge) is not something the agent can reliably shorten —
+    // it file-forwards terminally, with NO _revising re-query invitation.
     const text = 'short but Slack rejected it';
     const slack = await runTextTurn(text, (s) => {
-      // First update call throws content_rejected; subsequent calls succeed.
       s.updateErrors = [makeSlackDeliveryError('msg_too_long')];
     });
     const updateTexts = slack.updates.map((u) => u.text);
-    // The _revising status is posted before the re-attempt.
-    expect(updateTexts.some((t) => t.includes('_revising for length'))).toBe(true);
-    // Inline delivery succeeded on the retry — the text appears as an update.
-    expect(updateTexts.some((t) => t === text)).toBe(true);
-    // No file upload (inline retry succeeded).
-    expect(slack.uploads).toHaveLength(0);
-    // No :x: error post
+    // No re-query invitation.
+    expect(updateTexts.every((t) => !t.includes('_revising for length'))).toBe(true);
+    // Content delivered as a file.
+    expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.data.toString('utf-8')).toBe(text);
     expect(updateTexts.every((t) => !t.includes(':x:'))).toBe(true);
   });
 
@@ -3851,26 +3849,21 @@ describe('SessionManager — deliverReply floor', () => {
     }
   });
 
-  it('inline transient retry then content_rejected → gateway retries; retry succeeds inline (never dropped)', async () => {
-    // Phase 2b: transient on attempt 1 → inline retry → content_rejected → tooBig=true →
-    // allowRetry=true → retry signal. Runner re-sends; attempt 2 has empty error queue →
-    // inline succeeds. Content is delivered; no file upload.
+  it('inline transient retry then content_rejected on a sub-limit reply → file-forwards (never dropped)', async () => {
+    // update #1 → rate_limited (transient); inline retry #2 → msg_too_long (content_rejected).
+    // A sub-limit content_rejected is not retry-eligible → file-forward terminal (no re-query).
     const text = 'short but flaky then rejected';
     const slack = await runTextTurn(text, (s) => {
-      // update #1 → rate_limited (transient); inline retry #2 → msg_too_long (content_rejected);
-      // attempt 2's update #3 → succeeds.
       s.updateErrors = [
         makeSlackDeliveryError('rate_limited'),
         makeSlackDeliveryError('msg_too_long'),
       ];
     });
     const updateTexts = slack.updates.map((u) => u.text);
-    // _revising status posted before the retry attempt.
-    expect(updateTexts.some((t) => t.includes('_revising for length'))).toBe(true);
-    // Inline delivery succeeded on the retry.
-    expect(updateTexts.some((t) => t === text)).toBe(true);
-    // No file upload.
-    expect(slack.uploads).toHaveLength(0);
+    expect(updateTexts.every((t) => !t.includes('_revising for length'))).toBe(true);
+    expect(updateTexts.some((t) => t.includes('full text attached as response.md'))).toBe(true);
+    expect(slack.uploads).toHaveLength(1);
+    expect(slack.uploads[0]?.data.toString('utf-8')).toBe(text);
     expect(updateTexts.every((t) => !t.includes(':x:'))).toBe(true);
   });
 
@@ -3907,6 +3900,12 @@ describe('buildReplyFeedback', () => {
   it('mentions the Slack size limit', () => {
     const fb = buildReplyFeedback(99999);
     expect(fb).toContain('Slack');
+  });
+
+  it('states the real inline threshold (SLACK_INLINE_LIMIT), not Slack’s hard 40000 limit', () => {
+    const fb = buildReplyFeedback(99999);
+    expect(fb).toContain(String(SLACK_INLINE_LIMIT));
+    expect(fb).not.toContain('40000');
   });
 
   it('returns a non-empty string for any positive byte count', () => {

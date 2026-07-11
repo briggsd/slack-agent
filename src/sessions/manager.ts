@@ -235,9 +235,9 @@ const POST_REPLY_MAX_RETRIES = 2;
  */
 export function buildReplyFeedback(byteLen: number): string {
   return (
-    `Your last reply was ${byteLen} bytes; Slack shows messages up to ~40000 and posts ` +
-    `longer ones as a file attachment instead of inline. Rewrite it to fit a chat message — ` +
-    `lead with the answer and move detail into a short summary.`
+    `Your last reply was ${byteLen} bytes; Slack shows replies up to ${SLACK_INLINE_LIMIT} bytes ` +
+    `inline and posts longer ones as a file attachment instead. Rewrite it to fit under ` +
+    `${SLACK_INLINE_LIMIT} bytes — lead with the answer and move detail into a short summary.`
   );
 }
 
@@ -1137,53 +1137,53 @@ export class SessionManager {
     }
 
     // Route on UTF-8 BYTE length, not text.length (UTF-16 code units): Slack sizes
-    // messages in bytes, so a multibyte-heavy reply must go straight to the file path
-    // rather than take a guaranteed-failing inline round-trip. The content_rejected
-    // fallthrough below stays as a safety net for anything that still slips through.
+    // messages in bytes. A genuine size overflow is the ONLY case the agent can fix by
+    // rewriting, so it is the only retry-eligible path — a shorter reply is what helps.
     const byteLen = Buffer.byteLength(text, 'utf-8');
-    let tooBig = byteLen > SLACK_INLINE_LIMIT;
+    if (byteLen > SLACK_INLINE_LIMIT) {
+      if (allowRetry) {
+        // Let the agent try to shorten the reply — post nothing this attempt.
+        return { kind: 'retry', feedback: buildReplyFeedback(byteLen) };
+      }
+      return this.fileForwardReply(text, placeholder, item, session);
+    }
 
-    if (!tooBig) {
-      // ── Inline path ──
-      try {
-        await updatePlaceholder(this.slack, placeholder, text);
-        return { kind: 'delivered' };
-      } catch (err: unknown) {
-        const cls = classifyDeliveryError(err);
-        if (cls === 'transient') {
-          try {
-            await updatePlaceholder(this.slack, placeholder, text);
-            return { kind: 'delivered' };
-          } catch (retryErr: unknown) {
-            const retryCls = classifyDeliveryError(retryErr);
-            // A retry that surfaces content_rejected must still fall through to the
-            // file path — otherwise a transient-then-too-long reply is dropped.
-            if (retryCls === 'content_rejected') {
-              tooBig = true;
-              // fall through to tooBig branch below
-            } else {
-              console.error(`[session] reply delivery transient retry exhausted ${session.key}: ${retryCls}`);
-              return { kind: 'gave_up', code: retryCls };
-            }
-          }
-        } else if (cls === 'content_rejected') {
-          tooBig = true;
-          // fall through to tooBig branch below
-        } else {
-          // unreachable or unknown — give up immediately
-          console.error(`[session] reply delivery failed ${session.key}: ${cls}`);
-          return { kind: 'gave_up', code: cls };
+    // ── Inline path (fits by bytes) ──
+    try {
+      await updatePlaceholder(this.slack, placeholder, text);
+      return { kind: 'delivered' };
+    } catch (err: unknown) {
+      const cls = classifyDeliveryError(err);
+      if (cls === 'transient') {
+        try {
+          await updatePlaceholder(this.slack, placeholder, text);
+          return { kind: 'delivered' };
+        } catch (retryErr: unknown) {
+          const retryCls = classifyDeliveryError(retryErr);
+          // A sub-limit content_rejected is a Slack byte-count edge case, not something the
+          // agent can reliably shorten its way out of — file-forward it (terminal), don't retry.
+          if (retryCls === 'content_rejected') return this.fileForwardReply(text, placeholder, item, session);
+          console.error(`[session] reply delivery transient retry exhausted ${session.key}: ${retryCls}`);
+          return { kind: 'gave_up', code: retryCls };
         }
       }
+      if (cls === 'content_rejected') return this.fileForwardReply(text, placeholder, item, session);
+      // unreachable or unknown — give up immediately
+      console.error(`[session] reply delivery failed ${session.key}: ${cls}`);
+      return { kind: 'gave_up', code: cls };
     }
+  }
 
-    // ── Too-big branch ──
-    if (allowRetry) {
-      // Let the agent try to shorten the reply — post nothing.
-      return { kind: 'retry', feedback: buildReplyFeedback(byteLen) };
-    }
-
-    // ── File-forward terminal (allowRetry=false or cap reached) ──
+  /**
+   * File-forward a reply that can't post inline: post a short preview then upload the full
+   * text as `response.md`. Never throws — the terminal path of {@link deliverReply}.
+   */
+  private async fileForwardReply(
+    text: string,
+    placeholder: Placeholder,
+    item: QueueItem,
+    session: Session,
+  ): Promise<DeliveryResult> {
     const filename = 'response.md';
     const preview = text.slice(0, PREVIEW_LEN);
 
