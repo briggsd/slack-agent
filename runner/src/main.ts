@@ -500,9 +500,9 @@ export async function runReadIssue(
   if (!outcome.ok) {
     return `READ ISSUE DID NOT COMPLETE: ${outcome.reason}. Tell the user the short failure reason.`;
   }
-  const { title, state, author, body, comments } = outcome.issue;
+  const { title, state, author, body, isPullRequest, comments, reviewComments, reviews } = outcome.issue;
   const parts: string[] = [
-    `ISSUE #${input.number} (${state}) — ${title}`,
+    `${isPullRequest ? 'PR' : 'ISSUE'} #${input.number} (${state}) — ${title}`,
     `Author: ${author}`,
     '',
     body,
@@ -516,6 +516,33 @@ export async function runReadIssue(
       const c = comments[i];
       if (c !== undefined) {
         parts.push('', `[${i + 1}] ${c.author}:`, c.body);
+      }
+    }
+  }
+  // Only a PR carries review threads — a plain issue's rendered text stays byte-identical to
+  // before this slice.
+  if (isPullRequest) {
+    parts.push('', `--- REVIEWS (${reviews.length}) ---`);
+    if (reviews.length === 0) {
+      parts.push('', 'No reviews.');
+    } else {
+      for (let i = 0; i < reviews.length; i++) {
+        const r = reviews[i];
+        if (r !== undefined) {
+          parts.push('', `[${i + 1}] ${r.author} (${r.state}):`, r.body);
+        }
+      }
+    }
+    parts.push('', `--- INLINE REVIEW COMMENTS (${reviewComments.length}) ---`);
+    if (reviewComments.length === 0) {
+      parts.push('', 'No inline review comments.');
+    } else {
+      for (let i = 0; i < reviewComments.length; i++) {
+        const c = reviewComments[i];
+        if (c !== undefined) {
+          const loc = c.line !== 0 ? `${c.path}:${c.line}` : c.path;
+          parts.push('', `[${i + 1}] ${c.author} — ${loc}:`, c.body);
+        }
       }
     }
   }
@@ -1570,8 +1597,10 @@ function buildCommitMcpServer(
     'read_issue',
     'Read a repository issue (title, body, state, author) plus up to 30 general comments ' +
       '(issue thread / general PR comments incl. CI review summaries) through the gateway credential path. ' +
+      'On a pull request, also returns up to 30 review summaries (approve/changes-requested/comment verdicts) ' +
+      'and up to 30 inline review comments (file path and line) left by reviewers. ' +
       'Pass the "owner/name" repo and the issue number. The gateway holds credentials; the token ' +
-      'never enters the container. The issue body and each comment body are capped at 16384 characters.',
+      'never enters the container. The issue body and each comment/review body are capped at 16384 characters.',
     readIssueSchema,
     async (args) => {
       const text = await runReadIssue(readIssueInputFromArgs(args), readIssueFn);

@@ -17,6 +17,19 @@ function makeResponse(body: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
+// `/pulls/{n}/comments` (inline review comments) would ALSO match a naive `.includes('/comments')`
+// check against `/issues/{n}/comments` (general comments) — landmine #2. Discriminate on
+// `/issues/` vs `/pulls/`, and on `/reviews` explicitly, so each stub only answers its own endpoint.
+function isIssueComments(url: string): boolean {
+  return url.includes('/issues/') && url.includes('/comments');
+}
+function isPullComments(url: string): boolean {
+  return url.includes('/pulls/') && url.includes('/comments');
+}
+function isPullReviews(url: string): boolean {
+  return url.includes('/pulls/') && url.includes('/reviews');
+}
+
 describe('RealReadIssueService', () => {
   it('rejects an invalid repo slug before leasing', async () => {
     const broker = new FakeBroker();
@@ -46,12 +59,13 @@ describe('RealReadIssueService', () => {
     expect(broker.leases).toHaveLength(0);
   });
 
-  it('happy path: leases, fetches issue and comments, revokes, returns issue data with comments', async () => {
+  it('happy path (plain issue): leases, fetches issue and comments, revokes, returns issue data with comments', async () => {
     const broker = new FakeBroker('test-gh-token');
     let callCount = 0;
     const fakeFetch = (url: string | URL | Request): Promise<Response> => {
       callCount++;
-      if (String(url).includes('/comments')) {
+      const u = String(url);
+      if (isIssueComments(u)) {
         return Promise.resolve(makeResponse([
           { body: 'First comment', user: { login: 'commenter1' } },
         ]));
@@ -75,7 +89,10 @@ describe('RealReadIssueService', () => {
         body: 'Steps to reproduce...',
         state: 'open',
         author: 'reporter',
+        isPullRequest: false,
         comments: [{ author: 'commenter1', body: 'First comment' }],
+        reviewComments: [],
+        reviews: [],
       },
     });
     expect(callCount).toBe(2);
@@ -84,11 +101,273 @@ describe('RealReadIssueService', () => {
     expect(broker.revokes).toHaveLength(1);
   });
 
+  it('happy path (PR): fetches issue, comments, review comments, and reviews (4 calls), returns them all', async () => {
+    const broker = new FakeBroker('test-gh-token');
+    const fetchCalls: string[] = [];
+    const fakeFetch = (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      fetchCalls.push(u);
+      if (isPullReviews(u)) {
+        return Promise.resolve(makeResponse([
+          { body: 'LGTM', user: { login: 'reviewer1' }, state: 'APPROVED' },
+        ]));
+      }
+      if (isPullComments(u)) {
+        return Promise.resolve(makeResponse([
+          { body: 'Please fix this', user: { login: 'reviewer2' }, path: 'src/foo.ts', line: 10 },
+        ]));
+      }
+      if (isIssueComments(u)) {
+        return Promise.resolve(makeResponse([
+          { body: 'General comment', user: { login: 'commenter1' } },
+        ]));
+      }
+      return Promise.resolve(makeResponse({
+        title: 'Add feature',
+        body: 'PR body',
+        state: 'open',
+        user: { login: 'author1' },
+        pull_request: { url: 'https://api.github.com/repos/owner/repo/pulls/7' },
+      }));
+    };
+
+    const svc = new RealReadIssueService(broker, fakeFetch as typeof fetch);
+    const outcome = await svc.readIssue({ host: 'github', repo: 'owner/repo', number: 7 });
+
+    expect(outcome).toEqual({
+      ok: true,
+      issue: {
+        title: 'Add feature',
+        body: 'PR body',
+        state: 'open',
+        author: 'author1',
+        isPullRequest: true,
+        comments: [{ author: 'commenter1', body: 'General comment' }],
+        reviewComments: [{ author: 'reviewer2', body: 'Please fix this', path: 'src/foo.ts', line: 10 }],
+        reviews: [{ author: 'reviewer1', body: 'LGTM', state: 'APPROVED' }],
+      },
+    });
+    expect(fetchCalls).toHaveLength(4);
+    expect(broker.revokes).toHaveLength(1);
+  });
+
+  it('plain issue makes zero calls to any pulls/ endpoint', async () => {
+    const broker = new FakeBroker();
+    const fetchCalls: string[] = [];
+    const fakeFetch = (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      fetchCalls.push(u);
+      if (isIssueComments(u)) {
+        return Promise.resolve(makeResponse([]));
+      }
+      return Promise.resolve(makeResponse({
+        title: 'Plain issue',
+        body: 'body',
+        state: 'open',
+        user: { login: 'reporter' },
+      }));
+    };
+
+    const svc = new RealReadIssueService(broker, fakeFetch as typeof fetch);
+    const outcome = await svc.readIssue({ host: 'github', repo: 'owner/repo', number: 8 });
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.issue.isPullRequest).toBe(false);
+      expect(outcome.issue.reviewComments).toEqual([]);
+      expect(outcome.issue.reviews).toEqual([]);
+    }
+    expect(fetchCalls).toHaveLength(2);
+    expect(fetchCalls.some((u) => u.includes('/pulls/'))).toBe(false);
+  });
+
+  it('a failure fetching PR review comments fails the whole read (fail-closed) and still revokes the lease', async () => {
+    const broker = new FakeBroker();
+    const fakeFetch = (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      if (isPullComments(u)) {
+        return Promise.resolve(makeResponse({ message: 'Forbidden' }, 403));
+      }
+      if (isPullReviews(u)) {
+        return Promise.resolve(makeResponse([]));
+      }
+      if (isIssueComments(u)) {
+        return Promise.resolve(makeResponse([]));
+      }
+      return Promise.resolve(makeResponse({
+        title: 'PR',
+        body: 'body',
+        state: 'open',
+        user: { login: 'author' },
+        pull_request: { url: 'x' },
+      }));
+    };
+
+    const svc = new RealReadIssueService(broker, fakeFetch as typeof fetch);
+    const outcome = await svc.readIssue({ host: 'github', repo: 'owner/repo', number: 9 });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.reason).toContain('403');
+    }
+    expect(broker.revokes).toHaveLength(1);
+  });
+
+  it('a failure fetching PR reviews fails the whole read (fail-closed) and still revokes the lease', async () => {
+    const broker = new FakeBroker();
+    const fakeFetch = (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      if (isPullReviews(u)) {
+        return Promise.resolve(makeResponse({ message: 'Forbidden' }, 403));
+      }
+      if (isPullComments(u)) {
+        return Promise.resolve(makeResponse([]));
+      }
+      if (isIssueComments(u)) {
+        return Promise.resolve(makeResponse([]));
+      }
+      return Promise.resolve(makeResponse({
+        title: 'PR',
+        body: 'body',
+        state: 'open',
+        user: { login: 'author' },
+        pull_request: { url: 'x' },
+      }));
+    };
+
+    const svc = new RealReadIssueService(broker, fakeFetch as typeof fetch);
+    const outcome = await svc.readIssue({ host: 'github', repo: 'owner/repo', number: 10 });
+
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.reason).toContain('403');
+    }
+    expect(broker.revokes).toHaveLength(1);
+  });
+
+  it('drops an empty-bodied COMMENTED review as noise but keeps empty-bodied APPROVED/CHANGES_REQUESTED reviews', async () => {
+    const broker = new FakeBroker();
+    const fakeFetch = (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      if (isPullReviews(u)) {
+        return Promise.resolve(makeResponse([
+          { body: '', user: { login: 'wrapper' }, state: 'COMMENTED' },
+          { body: '', user: { login: 'approver' }, state: 'APPROVED' },
+          { body: '', user: { login: 'blocker' }, state: 'CHANGES_REQUESTED' },
+          { body: 'has content', user: { login: 'commenter' }, state: 'COMMENTED' },
+        ]));
+      }
+      if (isPullComments(u)) {
+        return Promise.resolve(makeResponse([]));
+      }
+      if (isIssueComments(u)) {
+        return Promise.resolve(makeResponse([]));
+      }
+      return Promise.resolve(makeResponse({
+        title: 'PR',
+        body: 'body',
+        state: 'open',
+        user: { login: 'author' },
+        pull_request: { url: 'x' },
+      }));
+    };
+
+    const svc = new RealReadIssueService(broker, fakeFetch as typeof fetch);
+    const outcome = await svc.readIssue({ host: 'github', repo: 'owner/repo', number: 11 });
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.issue.reviews).toEqual([
+        { author: 'approver', body: '', state: 'APPROVED' },
+        { author: 'blocker', body: '', state: 'CHANGES_REQUESTED' },
+        { author: 'commenter', body: 'has content', state: 'COMMENTED' },
+      ]);
+    }
+  });
+
+  it('caps review comments and reviews at READ_ISSUE_COMMENTS_MAX (newest-kept)', async () => {
+    const broker = new FakeBroker();
+    const manyReviewComments = Array.from({ length: READ_ISSUE_COMMENTS_MAX + 5 }, (_, i) => ({
+      body: `review comment ${i}`,
+      user: { login: `reviewer${i}` },
+      path: 'src/foo.ts',
+      line: i,
+    }));
+    const manyReviews = Array.from({ length: READ_ISSUE_COMMENTS_MAX + 5 }, (_, i) => ({
+      body: `review ${i}`,
+      user: { login: `approver${i}` },
+      state: 'APPROVED',
+    }));
+    const fakeFetch = (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      if (isPullComments(u)) {
+        return Promise.resolve(makeResponse(manyReviewComments));
+      }
+      if (isPullReviews(u)) {
+        return Promise.resolve(makeResponse(manyReviews));
+      }
+      if (isIssueComments(u)) {
+        return Promise.resolve(makeResponse([]));
+      }
+      return Promise.resolve(makeResponse({
+        title: 'PR',
+        body: 'body',
+        state: 'open',
+        user: { login: 'author' },
+        pull_request: { url: 'x' },
+      }));
+    };
+
+    const svc = new RealReadIssueService(broker, fakeFetch as typeof fetch);
+    const outcome = await svc.readIssue({ host: 'github', repo: 'owner/repo', number: 12 });
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.issue.reviewComments).toHaveLength(READ_ISSUE_COMMENTS_MAX);
+      expect(outcome.issue.reviewComments[0]).toEqual({ author: 'reviewer5', body: 'review comment 5', path: 'src/foo.ts', line: 5 });
+      expect(outcome.issue.reviews).toHaveLength(READ_ISSUE_COMMENTS_MAX);
+      expect(outcome.issue.reviews[0]).toEqual({ author: 'approver5', body: 'review 5', state: 'APPROVED' });
+    }
+  });
+
+  it('caps a review comment body and a review body at READ_ISSUE_BODY_MAX', async () => {
+    const broker = new FakeBroker();
+    const longBody = 'z'.repeat(READ_ISSUE_BODY_MAX + 500);
+    const fakeFetch = (url: string | URL | Request): Promise<Response> => {
+      const u = String(url);
+      if (isPullComments(u)) {
+        return Promise.resolve(makeResponse([{ body: longBody, user: { login: 'reviewer' }, path: 'x', line: 1 }]));
+      }
+      if (isPullReviews(u)) {
+        return Promise.resolve(makeResponse([{ body: longBody, user: { login: 'reviewer' }, state: 'CHANGES_REQUESTED' }]));
+      }
+      if (isIssueComments(u)) {
+        return Promise.resolve(makeResponse([]));
+      }
+      return Promise.resolve(makeResponse({
+        title: 'PR',
+        body: 'body',
+        state: 'open',
+        user: { login: 'author' },
+        pull_request: { url: 'x' },
+      }));
+    };
+
+    const svc = new RealReadIssueService(broker, fakeFetch as typeof fetch);
+    const outcome = await svc.readIssue({ host: 'github', repo: 'owner/repo', number: 13 });
+
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.issue.reviewComments[0]?.body.length).toBe(READ_ISSUE_BODY_MAX);
+      expect(outcome.issue.reviews[0]?.body.length).toBe(READ_ISSUE_BODY_MAX);
+    }
+  });
+
   it('caps an oversized body at READ_ISSUE_BODY_MAX', async () => {
     const broker = new FakeBroker();
     const oversizedBody = 'x'.repeat(READ_ISSUE_BODY_MAX + 1000);
     const fakeFetch = (url: string | URL | Request): Promise<Response> => {
-      if (String(url).includes('/comments')) {
+      if (isIssueComments(String(url))) {
         return Promise.resolve(makeResponse([]));
       }
       return Promise.resolve(makeResponse({
@@ -150,7 +429,7 @@ describe('RealReadIssueService', () => {
       user: { login: `user${i}` },
     }));
     const fakeFetch = (url: string | URL | Request): Promise<Response> => {
-      if (String(url).includes('/comments')) {
+      if (isIssueComments(String(url))) {
         return Promise.resolve(makeResponse(manyComments));
       }
       return Promise.resolve(makeResponse({
@@ -182,7 +461,7 @@ describe('RealReadIssueService', () => {
     const broker = new FakeBroker();
     const longBody = 'y'.repeat(READ_ISSUE_BODY_MAX + 500);
     const fakeFetch = (url: string | URL | Request): Promise<Response> => {
-      if (String(url).includes('/comments')) {
+      if (isIssueComments(String(url))) {
         return Promise.resolve(makeResponse([
           { body: longBody, user: { login: 'verbose' } },
         ]));
@@ -209,7 +488,7 @@ describe('RealReadIssueService', () => {
   it('returns ok:false when comments fetch fails and still revokes the lease', async () => {
     const broker = new FakeBroker();
     const fakeFetch = (url: string | URL | Request): Promise<Response> => {
-      if (String(url).includes('/comments')) {
+      if (isIssueComments(String(url))) {
         return Promise.resolve(makeResponse({ message: 'Forbidden' }, 403));
       }
       return Promise.resolve(makeResponse({
