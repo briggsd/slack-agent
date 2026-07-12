@@ -11,7 +11,19 @@ import { RequestCoordinator } from './request-coordinator.js';
 
 /** The outcome of reading an issue, as the read_issue tool sees it. */
 export type ReadIssueOutcome =
-  | { ok: true; issue: { title: string; body: string; state: 'open' | 'closed'; author: string; comments: { author: string; body: string }[] } }
+  | {
+      ok: true;
+      issue: {
+        title: string;
+        body: string;
+        state: 'open' | 'closed';
+        author: string;
+        isPullRequest: boolean;
+        comments: { author: string; body: string }[];
+        reviewComments: { author: string; body: string; path: string; line: number }[];
+        reviews: { author: string; body: string; state: string }[];
+      };
+    }
   | { ok: false; reason: string };
 
 export interface ReadIssueInput {

@@ -76,13 +76,18 @@ export interface GitHostProvider {
     fetchFn: FetchFn;
     comment: string;
   }): Promise<{ url: string }>;
-  /** Read an issue (also matches PRs on GitHub). Returns title, body, state, and author. */
+  /**
+   * Read an issue (also matches PRs on GitHub). Returns title, body, state, and author, plus
+   * `isPullRequest` — derived from whether the raw payload carries a `pull_request` key, which
+   * GitHub includes iff the number is a PR. Callers use this to decide whether to fetch the
+   * PR-only review endpoints below.
+   */
   getIssue(req: {
     repo: string;
     number: number;
     token: string;
     fetchFn: FetchFn;
-  }): Promise<{ title: string; body: string; state: 'open' | 'closed'; author: string }>;
+  }): Promise<{ title: string; body: string; state: 'open' | 'closed'; author: string; isPullRequest: boolean }>;
   /** Read general comments on an issue/PR (issues/{n}/comments). Returns all comments from a single page. */
   getIssueComments(req: {
     repo: string;
@@ -90,6 +95,26 @@ export interface GitHostProvider {
     token: string;
     fetchFn: FetchFn;
   }): Promise<Array<{ author: string; body: string }>>;
+  /**
+   * Read inline (per-file, per-line) review comments on a PR (pulls/{n}/comments). 404s if
+   * `number` is not a PR — callers must gate this call on `getIssue(...).isPullRequest`.
+   */
+  getPullReviewComments(req: {
+    repo: string;
+    number: number;
+    token: string;
+    fetchFn: FetchFn;
+  }): Promise<Array<{ author: string; body: string; path: string; line: number }>>;
+  /**
+   * Read review summaries on a PR (pulls/{n}/reviews). 404s if `number` is not a PR — callers
+   * must gate this call on `getIssue(...).isPullRequest`.
+   */
+  getPullReviews(req: {
+    repo: string;
+    number: number;
+    token: string;
+    fetchFn: FetchFn;
+  }): Promise<Array<{ author: string; body: string; state: string }>>;
 }
 
 /** GitHub implementation. Credentials travel as Bearer tokens; never embedded in URLs. */
@@ -293,7 +318,7 @@ export class GithubProvider implements GitHostProvider {
     number: number;
     token: string;
     fetchFn: FetchFn;
-  }): Promise<{ title: string; body: string; state: 'open' | 'closed'; author: string }> {
+  }): Promise<{ title: string; body: string; state: 'open' | 'closed'; author: string; isPullRequest: boolean }> {
     const url = `https://api.github.com/repos/${req.repo}/issues/${req.number}`;
     const res = await req.fetchFn(url, {
       headers: {
@@ -312,14 +337,18 @@ export class GithubProvider implements GitHostProvider {
       body?: unknown;
       state?: unknown;
       user?: { login?: unknown };
+      pull_request?: unknown;
     };
 
     const title = typeof data.title === 'string' ? data.title : '';
     const body = (data.body === null || data.body === undefined || typeof data.body !== 'string') ? '' : data.body;
     const state: 'open' | 'closed' = data.state === 'closed' ? 'closed' : 'open';
     const author = typeof data.user?.login === 'string' ? data.user.login : '';
+    // GitHub includes a `pull_request` object on issues/{n} iff the number is a PR — the
+    // discriminator the design decision keys the conditional second fetch off of.
+    const isPullRequest = data.pull_request !== undefined && data.pull_request !== null;
 
-    return { title, body, state, author };
+    return { title, body, state, author, isPullRequest };
   }
 
   async getIssueComments(req: {
@@ -351,6 +380,77 @@ export class GithubProvider implements GitHostProvider {
       const body = (e.body === null || e.body === undefined || typeof e.body !== 'string') ? '' : e.body;
       const author = typeof e.user?.login === 'string' ? e.user.login : '';
       return { author, body };
+    });
+  }
+
+  async getPullReviewComments(req: {
+    repo: string;
+    number: number;
+    token: string;
+    fetchFn: FetchFn;
+  }): Promise<Array<{ author: string; body: string; path: string; line: number }>> {
+    const url = `https://api.github.com/repos/${req.repo}/pulls/${req.number}/comments?per_page=100`;
+    const res = await req.fetchFn(url, {
+      headers: {
+        Authorization: `Bearer ${req.token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'slack-agent',
+      },
+    });
+
+    if (!res.ok) {
+      throw new Error(`GitHub API error ${res.status} fetching pull request review comments${await safeReason(res)}`);
+    }
+
+    const data = (await res.json()) as unknown;
+    if (!Array.isArray(data)) {
+      throw new Error('GitHub API returned a non-array pull request review comments list');
+    }
+
+    return data.map((entry: unknown) => {
+      const e = entry as { body?: unknown; user?: { login?: unknown }; path?: unknown; line?: unknown };
+      const body = (e.body === null || e.body === undefined || typeof e.body !== 'string') ? '' : e.body;
+      const author = typeof e.user?.login === 'string' ? e.user.login : '';
+      const path = typeof e.path === 'string' ? e.path : '';
+      // `line` is nullable on GitHub (outdated comments whose hunk no longer exists); coerce to 0,
+      // matching the codebase's existing defensive style. The renderer omits the suffix at 0.
+      const line = typeof e.line === 'number' ? e.line : 0;
+      return { author, body, path, line };
+    });
+  }
+
+  async getPullReviews(req: {
+    repo: string;
+    number: number;
+    token: string;
+    fetchFn: FetchFn;
+  }): Promise<Array<{ author: string; body: string; state: string }>> {
+    const url = `https://api.github.com/repos/${req.repo}/pulls/${req.number}/reviews?per_page=100`;
+    const res = await req.fetchFn(url, {
+      headers: {
+        Authorization: `Bearer ${req.token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'slack-agent',
+      },
+    });
+
+    if (!res.ok) {
+      throw new Error(`GitHub API error ${res.status} fetching pull request reviews${await safeReason(res)}`);
+    }
+
+    const data = (await res.json()) as unknown;
+    if (!Array.isArray(data)) {
+      throw new Error('GitHub API returned a non-array pull request reviews list');
+    }
+
+    return data.map((entry: unknown) => {
+      const e = entry as { body?: unknown; user?: { login?: unknown }; state?: unknown };
+      const body = (e.body === null || e.body === undefined || typeof e.body !== 'string') ? '' : e.body;
+      const author = typeof e.user?.login === 'string' ? e.user.login : '';
+      // A plain coerced string, not a narrowed union — GitHub can add states and an unknown one
+      // must not fail the parse.
+      const state = typeof e.state === 'string' ? e.state : '';
+      return { author, body, state };
     });
   }
 

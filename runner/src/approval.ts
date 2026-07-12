@@ -391,6 +391,7 @@ export function parseInbound(line: string): InboundParsed {
         return { kind: 'bad', error: 'unexpected read_issue_result shape' };
       }
       const rawIssue = issue as Record<string, unknown>;
+      const isPullRequest = rawIssue['isPullRequest'] === true;
       const rawComments = rawIssue['comments'];
       const comments: { author: string; body: string }[] = Array.isArray(rawComments)
         ? (rawComments as unknown[]).map((c: unknown) => {
@@ -401,12 +402,38 @@ export function parseInbound(line: string): InboundParsed {
             };
           })
         : [];
+      const rawReviewComments = rawIssue['reviewComments'];
+      const reviewComments: { author: string; body: string; path: string; line: number }[] = Array.isArray(rawReviewComments)
+        ? (rawReviewComments as unknown[]).map((c: unknown) => {
+            const entry = c as Record<string, unknown>;
+            return {
+              author: typeof entry['author'] === 'string' ? entry['author'] : '',
+              body: typeof entry['body'] === 'string' ? entry['body'] : '',
+              path: typeof entry['path'] === 'string' ? entry['path'] : '',
+              line: typeof entry['line'] === 'number' ? entry['line'] : 0,
+            };
+          })
+        : [];
+      const rawReviews = rawIssue['reviews'];
+      const reviews: { author: string; body: string; state: string }[] = Array.isArray(rawReviews)
+        ? (rawReviews as unknown[]).map((r: unknown) => {
+            const entry = r as Record<string, unknown>;
+            return {
+              author: typeof entry['author'] === 'string' ? entry['author'] : '',
+              body: typeof entry['body'] === 'string' ? entry['body'] : '',
+              state: typeof entry['state'] === 'string' ? entry['state'] : '',
+            };
+          })
+        : [];
       const issueTyped = {
         title: rawIssue['title'] as string,
         body: rawIssue['body'] as string,
         state: rawIssue['state'] as 'open' | 'closed',
         author: rawIssue['author'] as string,
+        isPullRequest,
         comments,
+        reviewComments,
+        reviews,
       };
       msg = { type: 'read_issue_result', id, ok: true, issue: issueTyped };
     } else if (typeof obj['reason'] === 'string') {

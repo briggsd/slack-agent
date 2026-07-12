@@ -18,7 +18,10 @@ export class FakeReadIssueService implements ReadIssueService {
       body: 'Fake issue body',
       state: 'open',
       author: 'fake-author',
+      isPullRequest: false,
       comments: [],
+      reviewComments: [],
+      reviews: [],
     },
   };
 

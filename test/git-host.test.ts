@@ -126,6 +126,7 @@ describe('GithubProvider — PR mutation APIs', () => {
       body: 'This is the body',
       state: 'open',
       author: 'octocat',
+      isPullRequest: false,
     });
     expect(fetchCalls).toHaveLength(1);
     expect(fetchCalls[0]?.url).toBe('https://api.github.com/repos/owner/repo/issues/42');
@@ -133,6 +134,49 @@ describe('GithubProvider — PR mutation APIs', () => {
     expect(headers['Authorization']).toBe('Bearer tok-issue');
     expect(headers['Accept']).toBe('application/vnd.github+json');
     expect(headers['User-Agent']).toBe('slack-agent');
+  });
+
+  it('getIssue reports isPullRequest true when the payload carries a pull_request key', async () => {
+    const fakeFetch = (): Promise<Response> =>
+      Promise.resolve(makeResponse({
+        title: 'Add feature',
+        body: 'PR body',
+        state: 'open',
+        user: { login: 'contributor' },
+        pull_request: { url: 'https://api.github.com/repos/owner/repo/pulls/42' },
+      }));
+
+    const result = await provider.getIssue({
+      repo: 'owner/repo',
+      number: 42,
+      token: 'tok',
+      fetchFn: fakeFetch as typeof fetch,
+    });
+
+    expect(result.isPullRequest).toBe(true);
+  });
+
+  it('getIssue reports isPullRequest false when pull_request is absent or null', async () => {
+    const fakeFetchAbsent = (): Promise<Response> =>
+      Promise.resolve(makeResponse({ title: 't', body: 'b', state: 'open', user: { login: 'u' } }));
+    const fakeFetchNull = (): Promise<Response> =>
+      Promise.resolve(makeResponse({ title: 't', body: 'b', state: 'open', user: { login: 'u' }, pull_request: null }));
+
+    const resultAbsent = await provider.getIssue({
+      repo: 'owner/repo',
+      number: 1,
+      token: 'tok',
+      fetchFn: fakeFetchAbsent as typeof fetch,
+    });
+    const resultNull = await provider.getIssue({
+      repo: 'owner/repo',
+      number: 1,
+      token: 'tok',
+      fetchFn: fakeFetchNull as typeof fetch,
+    });
+
+    expect(resultAbsent.isPullRequest).toBe(false);
+    expect(resultNull.isPullRequest).toBe(false);
   });
 
   it('getIssue maps null body to empty string', async () => {
@@ -305,5 +349,169 @@ describe('GithubProvider — PR mutation APIs', () => {
     expect(JSON.parse((fetchCalls[0]?.init.body as string) ?? '{}')).toEqual({
       body: 'Please re-run checks.',
     });
+  });
+
+  it('getPullReviewComments GETs pulls/comments with per_page=100 and parses author+body+path+line', async () => {
+    const fetchCalls: { url: string; init: RequestInit }[] = [];
+    const fakeFetch = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      fetchCalls.push({ url: String(url), init: init ?? {} });
+      return Promise.resolve(makeResponse([
+        { body: 'Please fix this', user: { login: 'alice' }, path: 'src/foo.ts', line: 42 },
+        { body: 'Nit', user: { login: 'bob' }, path: 'src/bar.ts', line: 7 },
+      ]));
+    };
+
+    const result = await provider.getPullReviewComments({
+      repo: 'owner/repo',
+      number: 42,
+      token: 'tok-review-comments',
+      fetchFn: fakeFetch as typeof fetch,
+    });
+
+    expect(result).toEqual([
+      { author: 'alice', body: 'Please fix this', path: 'src/foo.ts', line: 42 },
+      { author: 'bob', body: 'Nit', path: 'src/bar.ts', line: 7 },
+    ]);
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]?.url).toBe('https://api.github.com/repos/owner/repo/pulls/42/comments?per_page=100');
+    const headers = fetchCalls[0]?.init.headers as Record<string, string>;
+    expect(headers['Authorization']).toBe('Bearer tok-review-comments');
+    expect(headers['Accept']).toBe('application/vnd.github+json');
+    expect(headers['User-Agent']).toBe('slack-agent');
+  });
+
+  it('getPullReviewComments maps null body to empty string and null line to 0', async () => {
+    const fakeFetch = (): Promise<Response> =>
+      Promise.resolve(makeResponse([
+        { body: null, user: { login: 'author1' }, path: 'src/foo.ts', line: null },
+        { body: undefined, user: { login: 'author2' }, line: undefined },
+      ]));
+
+    const result = await provider.getPullReviewComments({
+      repo: 'owner/repo',
+      number: 1,
+      token: 'tok',
+      fetchFn: fakeFetch as typeof fetch,
+    });
+
+    expect(result[0]).toEqual({ author: 'author1', body: '', path: 'src/foo.ts', line: 0 });
+    expect(result[1]).toEqual({ author: 'author2', body: '', path: '', line: 0 });
+  });
+
+  it('getPullReviewComments throws on non-ok response without leaking the token', async () => {
+    const token = 'secret-review-comments-token';
+    const fakeFetch = (): Promise<Response> =>
+      Promise.resolve(makeResponse({ message: 'Not Found' }, 404));
+
+    await expect(provider.getPullReviewComments({
+      repo: 'owner/repo',
+      number: 999,
+      token,
+      fetchFn: fakeFetch as typeof fetch,
+    })).rejects.toThrow('GitHub API error 404 fetching pull request review comments — Not Found');
+
+    await provider.getPullReviewComments({
+      repo: 'owner/repo',
+      number: 999,
+      token,
+      fetchFn: fakeFetch as typeof fetch,
+    }).catch((err: unknown) => {
+      if (err instanceof Error) {
+        expect(err.message).not.toContain(token);
+      }
+    });
+  });
+
+  it('getPullReviewComments throws when the response body is not an array', async () => {
+    const fakeFetch = (): Promise<Response> =>
+      Promise.resolve(makeResponse({ message: 'unexpected object' }));
+
+    await expect(provider.getPullReviewComments({
+      repo: 'owner/repo',
+      number: 42,
+      token: 'tok',
+      fetchFn: fakeFetch as typeof fetch,
+    })).rejects.toThrow('GitHub API returned a non-array pull request review comments list');
+  });
+
+  it('getPullReviews GETs pulls/reviews with per_page=100 and parses author+body+state', async () => {
+    const fetchCalls: { url: string; init: RequestInit }[] = [];
+    const fakeFetch = (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      fetchCalls.push({ url: String(url), init: init ?? {} });
+      return Promise.resolve(makeResponse([
+        { body: 'LGTM overall', user: { login: 'alice' }, state: 'APPROVED' },
+        { body: '', user: { login: 'bob' }, state: 'CHANGES_REQUESTED' },
+      ]));
+    };
+
+    const result = await provider.getPullReviews({
+      repo: 'owner/repo',
+      number: 42,
+      token: 'tok-reviews',
+      fetchFn: fakeFetch as typeof fetch,
+    });
+
+    expect(result).toEqual([
+      { author: 'alice', body: 'LGTM overall', state: 'APPROVED' },
+      { author: 'bob', body: '', state: 'CHANGES_REQUESTED' },
+    ]);
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]?.url).toBe('https://api.github.com/repos/owner/repo/pulls/42/reviews?per_page=100');
+    const headers = fetchCalls[0]?.init.headers as Record<string, string>;
+    expect(headers['Authorization']).toBe('Bearer tok-reviews');
+    expect(headers['Accept']).toBe('application/vnd.github+json');
+    expect(headers['User-Agent']).toBe('slack-agent');
+  });
+
+  it('getPullReviews preserves an unknown state string without narrowing', async () => {
+    const fakeFetch = (): Promise<Response> =>
+      Promise.resolve(makeResponse([
+        { body: 'weird', user: { login: 'carol' }, state: 'SOME_FUTURE_STATE' },
+      ]));
+
+    const result = await provider.getPullReviews({
+      repo: 'owner/repo',
+      number: 1,
+      token: 'tok',
+      fetchFn: fakeFetch as typeof fetch,
+    });
+
+    expect(result[0]?.state).toBe('SOME_FUTURE_STATE');
+  });
+
+  it('getPullReviews throws on non-ok response without leaking the token', async () => {
+    const token = 'secret-reviews-token';
+    const fakeFetch = (): Promise<Response> =>
+      Promise.resolve(makeResponse({ message: 'Not Found' }, 404));
+
+    await expect(provider.getPullReviews({
+      repo: 'owner/repo',
+      number: 999,
+      token,
+      fetchFn: fakeFetch as typeof fetch,
+    })).rejects.toThrow('GitHub API error 404 fetching pull request reviews — Not Found');
+
+    await provider.getPullReviews({
+      repo: 'owner/repo',
+      number: 999,
+      token,
+      fetchFn: fakeFetch as typeof fetch,
+    }).catch((err: unknown) => {
+      if (err instanceof Error) {
+        expect(err.message).not.toContain(token);
+      }
+    });
+  });
+
+  it('getPullReviews throws when the response body is not an array', async () => {
+    const fakeFetch = (): Promise<Response> =>
+      Promise.resolve(makeResponse({ message: 'unexpected object' }));
+
+    await expect(provider.getPullReviews({
+      repo: 'owner/repo',
+      number: 42,
+      token: 'tok',
+      fetchFn: fakeFetch as typeof fetch,
+    })).rejects.toThrow('GitHub API returned a non-array pull request reviews list');
   });
 });

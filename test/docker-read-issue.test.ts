@@ -106,7 +106,10 @@ describe('DockerRunner — request_read_issue round-trip', () => {
       body: 'Steps to reproduce the bug...',
       state: 'open',
       author: 'reporter1',
+      isPullRequest: false,
       comments: [],
+      reviewComments: [],
+      reviews: [],
     });
     const { runner, fake } = await makeReadyRunner({ readIssueService });
 
@@ -137,7 +140,10 @@ describe('DockerRunner — request_read_issue round-trip', () => {
         body: 'Steps to reproduce the bug...',
         state: 'open',
         author: 'reporter1',
+        isPullRequest: false,
         comments: [],
+        reviewComments: [],
+        reviews: [],
       },
     });
 
@@ -146,6 +152,57 @@ describe('DockerRunner — request_read_issue round-trip', () => {
       repo: 'owner/repo',
       number: 42,
     }]);
+
+    fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
+    expect((await e2Promise).value).toEqual({ type: 'post_reply', text: 'done' });
+  });
+
+  it('request_read_issue on a PR writes read_issue_result with review threads intact', async () => {
+    const readIssueService = new FakeReadIssueService();
+    readIssueService.setIssue({
+      title: 'Add feature',
+      body: 'PR body',
+      state: 'open',
+      author: 'author1',
+      isPullRequest: true,
+      comments: [{ author: 'commenter1', body: 'General comment' }],
+      reviewComments: [{ author: 'reviewer2', body: 'Please fix this', path: 'src/foo.ts', line: 10 }],
+      reviews: [{ author: 'reviewer1', body: 'LGTM', state: 'APPROVED' }],
+    });
+    const { runner, fake } = await makeReadyRunner({ readIssueService });
+
+    const iter = runner.send('read issue')[Symbol.asyncIterator]();
+    const e1Promise = iter.next();
+    await tick();
+
+    fake.writeOut(JSON.stringify({
+      type: 'request_read_issue',
+      id: 'read-issue-pr-1',
+      host: 'github',
+      repo: 'owner/repo',
+      number: 7,
+    }));
+
+    await e1Promise;
+
+    const e2Promise = iter.next();
+    const resultLine = await waitForStdinLine(fake, (l) => l.includes('read_issue_result'));
+    const parsedResult = JSON.parse(resultLine ?? '{}') as Record<string, unknown>;
+    expect(parsedResult).toEqual({
+      type: 'read_issue_result',
+      id: 'read-issue-pr-1',
+      ok: true,
+      issue: {
+        title: 'Add feature',
+        body: 'PR body',
+        state: 'open',
+        author: 'author1',
+        isPullRequest: true,
+        comments: [{ author: 'commenter1', body: 'General comment' }],
+        reviewComments: [{ author: 'reviewer2', body: 'Please fix this', path: 'src/foo.ts', line: 10 }],
+        reviews: [{ author: 'reviewer1', body: 'LGTM', state: 'APPROVED' }],
+      },
+    });
 
     fake.writeOut(JSON.stringify({ type: 'request_post_reply', id: turnId(fake), text: 'done' }));
     expect((await e2Promise).value).toEqual({ type: 'post_reply', text: 'done' });

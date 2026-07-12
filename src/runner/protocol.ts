@@ -191,12 +191,26 @@ export type ProvisionResultMessage = {
  * `issue` is present iff `ok`. `reason` is a short diagnostic (present iff `!ok`, token-free).
  * (`exactOptionalPropertyTypes` is on — `issue` and `reason` are genuinely optional, never
  * `undefined`-valued.)
+ *
+ * `isPullRequest`, `reviewComments`, and `reviews` are always present (not optional): a plain
+ * issue gets `isPullRequest: false` and both arrays empty, with zero extra GitHub calls made to
+ * get there. On a PR, `reviewComments` holds inline per-file/per-line review comments
+ * (`pulls/{n}/comments`) and `reviews` holds review verdicts (`pulls/{n}/reviews`).
  */
 export type ReadIssueResultMessage = {
   type: 'read_issue_result';
   id: string;       // echoes the request_read_issue this answers
   ok: boolean;
-  issue?: { title: string; body: string; state: 'open' | 'closed'; author: string; comments: { author: string; body: string }[] }; // present iff ok
+  issue?: {
+    title: string;
+    body: string;
+    state: 'open' | 'closed';
+    author: string;
+    isPullRequest: boolean;
+    comments: { author: string; body: string }[];
+    reviewComments: { author: string; body: string; path: string; line: number }[];
+    reviews: { author: string; body: string; state: string }[];
+  }; // present iff ok
   reason?: string;  // present iff !ok — short, token-free
 };
 

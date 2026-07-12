@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { ApprovalCoordinator, parseInbound } from '../src/approval.js';
-import type { BuildResultMessage, PostReplyResultMessage } from '../src/protocol.js';
+import type { BuildResultMessage, PostReplyResultMessage, ReadIssueResultMessage } from '../src/protocol.js';
 
 function makeCoordinator() {
   const emitted: Array<{ specRef: string; id: string }> = [];
@@ -332,6 +332,121 @@ describe('parseInbound — post_reply_result', () => {
 
   it('flags non-string id as bad', () => {
     const result = parseInbound(JSON.stringify({ type: 'post_reply_result', id: 42, ok: true }));
+    expect(result.kind).toBe('bad');
+  });
+});
+
+describe('parseInbound — read_issue_result', () => {
+  // Landmine: parseInbound builds `issueTyped` by explicit field enumeration from
+  // `Record<string, unknown>` casts, NOT a spread — a field added everywhere else but forgotten
+  // here is silently dropped at runtime with no type error. This test round-trips a PR's review
+  // threads through parseInbound and would fail if isPullRequest/reviewComments/reviews were
+  // ever omitted from that enumeration again.
+  it('round-trips isPullRequest, reviewComments, and reviews on a PR read', () => {
+    const result = parseInbound(
+      JSON.stringify({
+        type: 'read_issue_result',
+        id: 'read-issue-1',
+        ok: true,
+        issue: {
+          title: 'Add feature',
+          body: 'PR body',
+          state: 'open',
+          author: 'author1',
+          isPullRequest: true,
+          comments: [{ author: 'ci-bot', body: 'CI summary' }],
+          reviewComments: [{ author: 'alice', body: 'Fix this', path: 'src/foo.ts', line: 42 }],
+          reviews: [{ author: 'bob', body: 'LGTM', state: 'APPROVED' }],
+        },
+      }),
+    );
+
+    expect(result).toEqual({
+      kind: 'read_issue_result',
+      msg: {
+        type: 'read_issue_result',
+        id: 'read-issue-1',
+        ok: true,
+        issue: {
+          title: 'Add feature',
+          body: 'PR body',
+          state: 'open',
+          author: 'author1',
+          isPullRequest: true,
+          comments: [{ author: 'ci-bot', body: 'CI summary' }],
+          reviewComments: [{ author: 'alice', body: 'Fix this', path: 'src/foo.ts', line: 42 }],
+          reviews: [{ author: 'bob', body: 'LGTM', state: 'APPROVED' }],
+        },
+      } satisfies ReadIssueResultMessage,
+    });
+  });
+
+  it('defaults isPullRequest to false and both lists to empty on a plain issue', () => {
+    const result = parseInbound(
+      JSON.stringify({
+        type: 'read_issue_result',
+        id: 'read-issue-2',
+        ok: true,
+        issue: {
+          title: 'Plain issue',
+          body: 'body',
+          state: 'open',
+          author: 'reporter',
+          comments: [],
+        },
+      }),
+    );
+
+    expect(result).toEqual({
+      kind: 'read_issue_result',
+      msg: {
+        type: 'read_issue_result',
+        id: 'read-issue-2',
+        ok: true,
+        issue: {
+          title: 'Plain issue',
+          body: 'body',
+          state: 'open',
+          author: 'reporter',
+          isPullRequest: false,
+          comments: [],
+          reviewComments: [],
+          reviews: [],
+        },
+      } satisfies ReadIssueResultMessage,
+    });
+  });
+
+  it('coerces a malformed inline review comment (non-string path, null line) to safe defaults', () => {
+    const result = parseInbound(
+      JSON.stringify({
+        type: 'read_issue_result',
+        id: 'read-issue-3',
+        ok: true,
+        issue: {
+          title: 'Add feature',
+          body: 'PR body',
+          state: 'open',
+          author: 'author1',
+          isPullRequest: true,
+          comments: [],
+          reviewComments: [{ author: 'alice', body: 'Fix this', path: 123, line: null }],
+          reviews: [{ author: 'bob', state: 42 }],
+        },
+      }),
+    );
+
+    expect(result.kind).toBe('read_issue_result');
+    if (result.kind === 'read_issue_result' && result.msg.ok) {
+      expect(result.msg.issue.reviewComments).toEqual([
+        { author: 'alice', body: 'Fix this', path: '', line: 0 },
+      ]);
+      expect(result.msg.issue.reviews).toEqual([{ author: 'bob', body: '', state: '' }]);
+    }
+  });
+
+  it('flags a missing issue as bad on ok:true', () => {
+    const result = parseInbound(JSON.stringify({ type: 'read_issue_result', id: 'r1', ok: true }));
     expect(result.kind).toBe('bad');
   });
 });

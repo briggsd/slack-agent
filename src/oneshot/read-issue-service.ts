@@ -45,6 +45,11 @@ function safeReasonFrom(err: unknown): string {
   return 'unknown error';
 }
 
+/** Cap untrusted external text at READ_ISSUE_BODY_MAX. */
+function capBody(body: string): string {
+  return body.length > READ_ISSUE_BODY_MAX ? body.slice(0, READ_ISSUE_BODY_MAX) : body;
+}
+
 export class RealReadIssueService implements ReadIssueService {
   constructor(
     private readonly broker: CredentialBroker,
@@ -88,14 +93,57 @@ export class RealReadIssueService implements ReadIssueService {
           fetchFn: this.fetchFn,
         }),
       ]);
-      const body = raw.body.length > READ_ISSUE_BODY_MAX ? raw.body.slice(0, READ_ISSUE_BODY_MAX) : raw.body;
+
+      // The PR-only review endpoints 404 on a plain issue, and this service is deliberately
+      // fail-closed (a sub-fetch rejection fails the whole read). So we only fire them when
+      // getIssue's `pull_request` discriminator says this number IS a PR — costing one extra
+      // round trip for PRs only, and zero extra HTTP calls on the plain-issue path.
+      let rawReviewComments: Array<{ author: string; body: string; path: string; line: number }> = [];
+      let rawReviews: Array<{ author: string; body: string; state: string }> = [];
+      if (raw.isPullRequest) {
+        [rawReviewComments, rawReviews] = await Promise.all([
+          provider.getPullReviewComments({
+            repo: req.repo,
+            number: req.number,
+            token: lease.token,
+            fetchFn: this.fetchFn,
+          }),
+          provider.getPullReviews({
+            repo: req.repo,
+            number: req.number,
+            token: lease.token,
+            fetchFn: this.fetchFn,
+          }),
+        ]);
+      }
+
+      const body = capBody(raw.body);
       // Keep the newest READ_ISSUE_COMMENTS_MAX of the fetched page (GitHub returns
       // oldest-first). See READ_ISSUE_COMMENTS_MAX for the >100-comment caveat.
       const comments = rawComments.slice(-READ_ISSUE_COMMENTS_MAX).map((c) => ({
         author: c.author,
-        body: c.body.length > READ_ISSUE_BODY_MAX ? c.body.slice(0, READ_ISSUE_BODY_MAX) : c.body,
+        body: capBody(c.body),
       }));
-      return { ok: true, issue: { ...raw, body, comments } };
+      const reviewComments = rawReviewComments.slice(-READ_ISSUE_COMMENTS_MAX).map((c) => ({
+        author: c.author,
+        body: capBody(c.body),
+        path: c.path,
+        line: c.line,
+      }));
+      // GitHub wraps each batch of inline comments in an empty COMMENTED review; it carries no
+      // information of its own (its content IS the inline comments), so drop it as noise. An
+      // empty-bodied APPROVED/CHANGES_REQUESTED review is kept — there the state IS the
+      // information.
+      const reviews = rawReviews
+        .filter((r) => !(r.body === '' && r.state === 'COMMENTED'))
+        .slice(-READ_ISSUE_COMMENTS_MAX)
+        .map((r) => ({
+          author: r.author,
+          body: capBody(r.body),
+          state: r.state,
+        }));
+
+      return { ok: true, issue: { ...raw, body, comments, reviewComments, reviews } };
     } catch (err) {
       return { ok: false, reason: safeReasonFrom(err) };
     } finally {
